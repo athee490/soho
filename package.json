@@ -6,11 +6,11 @@
   "packageManager": "pnpm@10.4.1",
   "engines": { "node": ">=20" },
   "scripts": {
-    "dev": "pnpm --parallel --filter @soho/web --filter @soho/api dev",
-    "build": "pnpm -r build",
-    "test": "pnpm -r test",
-    "typecheck": "pnpm -r typecheck",
-    "lint": "pnpm -r lint"
+    "dev": "pnpm --filter @soho/contracts build && pnpm --parallel --filter @soho/web --filter @soho/api dev",
+    "build": "pnpm --filter @soho/contracts build && pnpm --filter @soho/web build && pnpm --filter @soho/api build",
+    "test": "pnpm --filter @soho/contracts test && pnpm --filter @soho/api test",
+    "typecheck": "pnpm --filter @soho/contracts typecheck && pnpm --filter @soho/web typecheck && pnpm --filter @soho/api typecheck",
+    "lint": "pnpm typecheck"
   },
   "devDependencies": {
     "typescript": "^5.7.3",

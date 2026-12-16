@@ -1,0 +1,129 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: soho
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - soho-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d soho"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks: [soho-internal]
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: api-runtime
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 8080
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL using the soho_app runtime role}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      APP_ORIGINS: ${APP_ORIGINS:-http://localhost:3000}
+      TRUST_PROXY: "false"
+      PGPOOL_MAX: ${PGPOOL_MAX:-12}
+      LOGIN_MAX_ATTEMPTS: ${LOGIN_MAX_ATTEMPTS:-8}
+      LOGIN_WINDOW_MS: ${LOGIN_WINDOW_MS:-900000}
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/api/v1/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks: [soho-internal]
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: web-runtime
+      args:
+        VITE_AUTH_MODE: server
+        VITE_API_BASE_URL: ""
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${SOHO_WEB_PORT:-3000}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks: [soho-internal]
+
+  db-migrate:
+    profiles: ["maintenance"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: api-runtime
+    environment:
+      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:?Set MIGRATION_DATABASE_URL as a PostgreSQL database-owner URL}
+      SOHO_APP_DB_PASSWORD: ${SOHO_APP_DB_PASSWORD:?Set a generated SOHO_APP_DB_PASSWORD}
+    command: ["sh", "-c", "node apps/api/dist/prepare-db.js && node apps/api/dist/migrate.js"]
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [soho-internal]
+    restart: "no"
+
+  demo-seed:
+    profiles: ["maintenance"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: api-runtime
+    environment:
+      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:?Set MIGRATION_DATABASE_URL as a PostgreSQL database-owner URL}
+      DEMO_SEED_CONFIRM: ${DEMO_SEED_CONFIRM:-NO}
+      DEMO_SEED_ORGANISATION_ID: ${DEMO_SEED_ORGANISATION_ID:-}
+      DEMO_SEED_WORKSPACE_ID: ${DEMO_SEED_WORKSPACE_ID:-}
+      DEMO_SEED_BRANCH_ID: ${DEMO_SEED_BRANCH_ID:-}
+      DEMO_SEED_ACTOR_ID: ${DEMO_SEED_ACTOR_ID:-}
+    command: ["node", "apps/api/dist/seed-demo.js"]
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [soho-internal]
+    restart: "no"
+
+  owner-bootstrap:
+    profiles: ["maintenance"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: api-runtime
+    environment:
+      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:?Set MIGRATION_DATABASE_URL as a PostgreSQL database-owner URL}
+      BOOTSTRAP_OWNER_EMAIL: ${BOOTSTRAP_OWNER_EMAIL:?Set BOOTSTRAP_OWNER_EMAIL}
+      BOOTSTRAP_OWNER_NAME: ${BOOTSTRAP_OWNER_NAME:?Set BOOTSTRAP_OWNER_NAME}
+      BOOTSTRAP_OWNER_PASSWORD: ${BOOTSTRAP_OWNER_PASSWORD:?Set a strong one-time BOOTSTRAP_OWNER_PASSWORD}
+      BOOTSTRAP_ORGANISATION_NAME: ${BOOTSTRAP_ORGANISATION_NAME:-Soho One Organisation}
+    command: ["node", "apps/api/dist/bootstrap.js"]
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [soho-internal]
+    restart: "no"
+
+volumes:
+  soho-postgres:
+    name: soho-one-postgres
+
+networks:
+  soho-internal:
+    name: soho-one-internal
+    driver: bridge

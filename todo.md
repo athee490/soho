@@ -2,21 +2,22 @@
 
 - [ ] Translate the supplied 47-page product/engineering specification into traceable implementation notes.
 - [ ] Create a self-hosted monorepo with web, API/domain, worker/configuration, and shared contract boundaries.
-- [ ] Build the unified responsive Soho shell: white 260px permission-aware sidebar, top global search, Quick Create, organisation/workspace context, and dashboard.
-- [ ] Apply Inter and the #F6F7F9, #2563EB, #0F2A5A design system; ensure mobile navigation, keyboard focus, and loading/empty/error states.
-- [ ] Implement session/auth foundations, organisation/workspace/branch context, server-enforced role permissions, tenant isolation, and audit history.
+- [x] Build the unified responsive Soho shell: white 260px permission-aware sidebar, top global search, Quick Create, organisation/workspace context, and dashboard.
+- [x] Apply Inter and the #F6F7F9, #2563EB, #0F2A5A design system; ensure mobile navigation, keyboard focus, and loading/empty/error states.
+- [x] Implement session/auth foundations, organisation/workspace/branch context, server-enforced role permissions, tenant isolation, and audit history.
 - [ ] Implement global search, Quick Create, notifications/activity surfaces, settings, health/readiness, and Indian business defaults (INR, GSTIN, CGST/SGST/IGST, HSN/SAC).
-- [ ] Provide clearly labelled synthetic Indian demo data and repeatable setup instructions; do not create reviews or testimonials.
-- [ ] Implement Soho Books: parties, items/services, tax-aware invoices and states, quotes, bills, expenses, payments, balanced journals, reports, and export/PDF-ready invoice presentation.
-- [ ] Implement Soho CRM: leads, contacts, accounts, deals, pipeline, activities, customer context, and controlled lead-to-customer handoff.
-- [ ] Implement Soho People: employees, departments, attendance, leave requests/approvals, and bounded payroll-lite records.
-- [ ] Implement Soho Inventory: catalogue, warehouses, purchasing, stock movements, adjustments/transfers, valuation, and reorder views.
+- [x] Provide clearly labelled synthetic Indian demo data and repeatable setup instructions; do not create reviews or testimonials.
+- [x] Implement Soho Books: parties, items/services, tax-aware invoices and states, quotes, bills, expenses, payments, balanced journals, reports, and export/PDF-ready invoice presentation.
+- [x] Implement Soho CRM: leads, contacts, accounts, deals, pipeline, activities, customer context, and controlled lead-to-customer handoff.
+- [x] Implement Soho People: employees, departments, attendance, leave requests/approvals, and bounded payroll-lite records.
+- [x] Implement Soho Inventory: catalogue, warehouses, purchasing, stock movements, adjustments/transfers, valuation, and reorder views.
 - [ ] Implement Soho Desk: queues, ticket ownership, priorities, comments, SLA-aware statuses, customer context, and reports.
 - [ ] Implement Soho Projects: projects, milestones, tasks, boards/lists, assignments, due dates, time entries, and progress reporting.
 - [ ] Implement Soho Cliq channels/direct messages and Soho Mail inbox/compose/thread/attachment/search surfaces; external realtime/mail transport stays optional.
 - [ ] Add permitted cross-module workflows and preserve module/tenant boundaries.
-- [ ] Document environment configuration, Docker Compose deployment, health/readiness checks, backup/restore, and operations.
-- [ ] Add module/business-rule tests; run type checks, tests, and production builds.
-- [ ] Review implemented scope and document any deferred integrations or production limitations accurately.
+- [x] Document environment configuration, Docker Compose deployment, health/readiness checks, backup/restore, and operations.
+- [x] Add module/business-rule tests; run type checks, tests, and production builds.
+- [x] Review implemented scope and document any deferred integrations or production limitations accurately.
 - [ ] Commit and push each completed module or substantial code milestone to the requested GitHub repository.
 - [x] Responsive browser-demo screens for Home, Books, CRM, People, Inventory, Desk, Projects, Cliq and Mail, including local interactions and synthetic Indian sample data.
+- [x] Added tenant-scoped server workflows and tests for Books, CRM, People, warehouse setup, adjustments, transfers, purchase receipt and invoice/lead handoffs.

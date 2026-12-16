@@ -16,6 +16,11 @@ export const DEMO_STATE: DemoState = {
     { ...base("item-3"), name: "USB-C docking station", sku: "IT-118", kind: "Product", unit: "pcs", hsnSac: "847180", taxRate: 18, price: "9600.00", cost: "6300.00", stock: 8, reorderPoint: 10 },
     { ...base("item-4"), name: "Onboarding workshop", sku: "SVC-ONBOARD", kind: "Service", unit: "session", hsnSac: "998313", taxRate: 18, price: "32000.00", cost: "0.00", stock: 0, reorderPoint: 0 },
   ],
+  warehouses: [
+    { ...base("wh-1"), name: "Bengaluru HQ", code: "BLR-HQ", city: "Bengaluru", state: "Karnataka", stateCode: "29" },
+    { ...base("wh-2"), name: "Mumbai Store", code: "MUM-ST", city: "Mumbai", state: "Maharashtra", stateCode: "27" },
+    { ...base("wh-3"), name: "Chennai Hub", code: "MAA-HUB", city: "Chennai", state: "Tamil Nadu", stateCode: "33" },
+  ],
   invoices: [
     { ...base("inv-1"), number: "INV-2026-0148", customer: "Aarav Systems Pvt. Ltd.", issuedOn: "2026-12-12", dueOn: "2027-01-11", status: "Sent", subtotal: "240000.00", tax: "43200.00", total: "283200.00", paid: "0.00", taxType: "CGST_SGST" },
     { ...base("inv-2"), number: "INV-2026-0147", customer: "Nila Works Studio", issuedOn: "2026-12-10", dueOn: "2026-12-25", status: "Partially paid", subtotal: "80000.00", tax: "14400.00", total: "94400.00", paid: "51800.00", taxType: "IGST" },
@@ -47,11 +52,19 @@ export const DEMO_STATE: DemoState = {
     { ...base("lead-2"), name: "Dev Mehta", company: "Fieldnote Labs", email: "dev@fieldnote.example", source: "Referral", owner: "Rohan Das", status: "Contacted", score: 72 },
     { ...base("lead-3"), name: "Isha Nair", company: "Marigold Foods", email: "isha@marigold.example", source: "Event", owner: "Ananya Shah", status: "New", score: 54 },
   ],
+  contacts: [
+    { ...base("contact-1"), name: "Mira Rao", email: "mira@aarav.example", phone: "+91 80 4100 1222", role: "Finance lead", accountId: "party-1", account: "Aarav Systems Pvt. Ltd." },
+    { ...base("contact-2"), name: "Dev Mehta", email: "dev@nilaworks.example", phone: "+91 22 4100 2333", role: "Operations director", accountId: "party-2", account: "Nila Works Studio" },
+  ],
   deals: [
     { ...base("deal-1"), name: "Meridian workspace rollout", account: "Meridian Health", stage: "Proposal", value: "1850000.00", probability: 70, owner: "Ananya Shah", closeDate: "2027-01-25" },
     { ...base("deal-2"), name: "Fieldnote renewal", account: "Fieldnote Labs", stage: "Negotiation", value: "640000.00", probability: 85, owner: "Rohan Das", closeDate: "2027-01-12" },
     { ...base("deal-3"), name: "Marigold team plan", account: "Marigold Foods", stage: "Needs analysis", value: "425000.00", probability: 35, owner: "Ananya Shah", closeDate: "2027-02-05" },
     { ...base("deal-4"), name: "Kiteworks support desk", account: "Kiteworks India", stage: "Qualification", value: "298000.00", probability: 20, owner: "Rohan Das", closeDate: "2027-02-18" },
+  ],
+  activities: [
+    { ...base("activity-1"), type: "Meeting", subject: "Proposal review", record: "Aarav Systems Pvt. Ltd.", recordId: "party-1", owner: "Ananya Shah", due: "2026-12-17 10:30", status: "Upcoming", notes: "Review workspace rollout proposal." },
+    { ...base("activity-2"), type: "Call", subject: "Renewal conversation", record: "Nila Works Studio", recordId: "party-2", owner: "Rohan Das", due: "2026-12-16 15:00", status: "Completed", notes: "Synthetic demonstration activity." },
   ],
   employees: [
     { ...base("emp-1"), name: "Ananya Shah", title: "Account Executive", department: "Sales", manager: "Priya Menon", email: "ananya@soho.example", status: "Active", location: "Bengaluru", salaryBand: "B2" },
@@ -59,18 +72,34 @@ export const DEMO_STATE: DemoState = {
     { ...base("emp-3"), name: "Aditi Kulkarni", title: "Product Designer", department: "Product", manager: "Karan Rao", email: "aditi@soho.example", status: "On leave", location: "Pune", salaryBand: "B2" },
     { ...base("emp-4"), name: "Kabir Iyer", title: "Support Specialist", department: "Customer Success", manager: "Rohan Das", email: "kabir@soho.example", status: "Active", location: "Chennai", salaryBand: "B1" },
   ],
+  departments: [
+    { ...base("dept-1"), name: "Sales", head: "Ananya Shah", employeeCount: 5 },
+    { ...base("dept-2"), name: "Customer Success", head: "Rohan Das", employeeCount: 8 },
+    { ...base("dept-3"), name: "Product", head: "Karan Rao", employeeCount: 6 },
+    { ...base("dept-4"), name: "Operations", head: "Priya Menon", employeeCount: 4 },
+  ],
+  attendance: [
+    { ...base("att-1"), employeeId: "emp-1", employee: "Ananya Shah", date: "2026-12-16", checkIn: "09:02", status: "Present", mode: "Office · Bengaluru" },
+    { ...base("att-2"), employeeId: "emp-2", employee: "Rohan Das", date: "2026-12-16", checkIn: "09:14", status: "Present", mode: "Office · Mumbai" },
+    { ...base("att-3"), employeeId: "emp-3", employee: "Aditi Kulkarni", date: "2026-12-16", status: "On leave", mode: "Earned leave" },
+    { ...base("att-4"), employeeId: "emp-4", employee: "Kabir Iyer", date: "2026-12-16", checkIn: "09:27", status: "Present", mode: "Office · Chennai" },
+  ],
+  payrollLite: [
+    { ...base("payroll-1"), employeeId: "emp-1", period: "2026-12", grossBand: "₹60,000–₹69,999", status: "Estimate only · review required", currency: "INR" },
+    { ...base("payroll-2"), employeeId: "emp-2", period: "2026-12", grossBand: "₹70,000–₹79,999", status: "Estimate only · review required", currency: "INR" },
+  ],
   leaveRequests: [
     { ...base("leave-1"), employee: "Aditi Kulkarni", type: "Earned leave", from: "2026-12-22", to: "2026-12-24", days: 3, status: "Pending", approver: "Karan Rao" },
     { ...base("leave-2"), employee: "Kabir Iyer", type: "Casual leave", from: "2026-12-19", to: "2026-12-19", days: 1, status: "Approved", approver: "Rohan Das" },
   ],
   movements: [
-    { ...base("mov-1"), item: "Ergonomic task chair", warehouse: "Bengaluru HQ", type: "Receipt", quantity: 18, reference: "GRN-2026-081", reason: "Purchase receipt", occurredAt: "2026-12-16T08:12:00.000Z" },
-    { ...base("mov-2"), item: "USB-C docking station", warehouse: "Bengaluru HQ", type: "Issue", quantity: -4, reference: "FUL-2026-044", reason: "Customer fulfilment", occurredAt: "2026-12-15T12:20:00.000Z" },
-    { ...base("mov-3"), item: "Ergonomic task chair", warehouse: "Mumbai Store", type: "Transfer in", quantity: 6, reference: "TRF-2026-019", reason: "Warehouse transfer", occurredAt: "2026-12-14T10:30:00.000Z" },
+    { ...base("mov-1"), itemId: "item-2", warehouseId: "wh-1", item: "Ergonomic task chair", warehouse: "Bengaluru HQ", type: "Receipt", quantity: 18, reference: "GRN-2026-081", reason: "Purchase receipt", occurredAt: "2026-12-16T08:12:00.000Z" },
+    { ...base("mov-2"), itemId: "item-3", warehouseId: "wh-1", item: "USB-C docking station", warehouse: "Bengaluru HQ", type: "Issue", quantity: -4, reference: "FUL-2026-044", reason: "Customer fulfilment", occurredAt: "2026-12-15T12:20:00.000Z" },
+    { ...base("mov-3"), itemId: "item-2", warehouseId: "wh-2", item: "Ergonomic task chair", warehouse: "Mumbai Store", type: "Transfer in", quantity: 6, reference: "TRF-2026-019", reason: "Warehouse transfer", occurredAt: "2026-12-14T10:30:00.000Z" },
   ],
   purchaseOrders: [
-    { ...base("po-1"), number: "PO-2026-068", vendor: "Kaveri Office Supply", expectedOn: "2026-12-20", status: "Part received", total: "354000.00", received: 12, ordered: 18 },
-    { ...base("po-2"), number: "PO-2026-067", vendor: "Summit IT Distribution", expectedOn: "2026-12-18", status: "Ordered", total: "96000.00", received: 0, ordered: 10 },
+    { ...base("po-1"), number: "PO-2026-068", vendorId: "party-3", itemId: "item-2", warehouseId: "wh-1", vendor: "Kaveri Office Supply", expectedOn: "2026-12-20", status: "Part received", total: "354000.00", received: 12, ordered: 18 },
+    { ...base("po-2"), number: "PO-2026-067", vendorId: "party-3", itemId: "item-3", warehouseId: "wh-2", vendor: "Summit IT Distribution", expectedOn: "2026-12-18", status: "Ordered", total: "96000.00", received: 0, ordered: 10 },
   ],
   tickets: [
     { ...base("ticket-1"), key: "SD-284", subject: "Invoice export missing GST breakdown", customer: "Aarav Systems Pvt. Ltd.", requester: "Kavya S.", queue: "Billing", assignee: "Kabir Iyer", priority: "High", status: "In progress", firstResponseDue: "2026-12-16T15:30:00.000Z", resolutionDue: "2026-12-18T12:00:00.000Z", updatedAt: stamp },

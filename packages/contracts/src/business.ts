@@ -35,7 +35,7 @@ export function calculateTaxLine(input: TaxLineInput): TaxLineTotal {
   const grossNumerator = parseMoneyToMinor(input.unitPrice) * quantityMicros;
   const afterDiscount = roundHalfUp(grossNumerator * BigInt(Math.round((100 - discount) * 100)), 10_000n * 1_000_000n);
   const rateBps = BigInt(Math.round(input.taxRate * 100));
-  const tax = input.taxType === "EXEMPT" ? 0n : roundHalfUp(afterDiscount * rateBps, 10_000n);
+  const tax = input.taxType === "EXEMPT" || input.taxType === "ZERO_RATED" ? 0n : roundHalfUp(afterDiscount * rateBps, 10_000n);
   const cgst = input.taxType === "CGST_SGST" ? roundHalfUp(tax, 2n) : 0n;
   const sgst = input.taxType === "CGST_SGST" ? tax - cgst : 0n;
   const igst = input.taxType === "IGST" ? tax : 0n;

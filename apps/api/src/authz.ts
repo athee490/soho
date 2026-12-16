@@ -1,0 +1,47 @@
+export type RoleKey = "super_admin" | "admin" | "manager" | "accountant" | "sales" | "employee" | "support_agent" | "viewer";
+export type ModuleKey = "home" | "books" | "crm" | "people" | "inventory" | "desk" | "projects" | "cliq" | "mail" | "reports" | "calendar" | "files" | "settings";
+export type PermissionKey = `${ModuleKey}:${"read" | "create" | "update" | "delete" | "approve" | "export"}`;
+export type AuthMembership = { userId: string; organisationId: string; workspaceId: string; branchIds: string[]; role: RoleKey; active: boolean };
+export type RequestedScope = { organisationId: string; workspaceId: string; branchId?: string | undefined };
+
+const allModules: ModuleKey[] = ["home", "books", "crm", "people", "inventory", "desk", "projects", "cliq", "mail", "reports", "calendar", "files", "settings"];
+const read = (...modules: ModuleKey[]): string[] => modules.map(module => `${module}:read`);
+export const ROLE_PERMISSIONS: Record<RoleKey, readonly string[]> = {
+  super_admin: ["*"],
+  admin: ["*"],
+  manager: [...read(...allModules), "people:approve", "people:update", "people:payroll-read", "people:payroll-create", "desk:update", "projects:update", "crm:update", "crm:handoff", "crm:convert", "inventory:update", "inventory:create"],
+  accountant: [...read("home", "books", "inventory", "reports", "files"), "books:create", "books:update", "books:approve", "books:export", "inventory:read"],
+  sales: [...read("home", "crm", "books", "projects", "cliq", "mail", "calendar", "files"), "crm:create", "crm:update", "crm:handoff", "crm:convert", "books:read"],
+  employee: [...read("home", "people", "projects", "cliq", "mail", "calendar", "files"), "people:create", "projects:update"],
+  support_agent: [...read("home", "crm", "desk", "cliq", "mail", "calendar", "files"), "desk:create", "desk:update"],
+  viewer: read(...allModules),
+};
+
+export function hasPermission(permissions: readonly string[], required: string): boolean {
+  return permissions.includes("*") || permissions.includes(required);
+}
+
+export function membershipMatchesScope(membership: AuthMembership, scope: RequestedScope): boolean {
+  if (!membership.active || !scope.organisationId || !scope.workspaceId) return false;
+  if (membership.organisationId !== scope.organisationId || membership.workspaceId !== scope.workspaceId) return false;
+  if (scope.branchId && membership.branchIds.length > 0 && !membership.branchIds.includes(scope.branchId)) return false;
+  return true;
+}
+
+export function assertScope(membership: AuthMembership, scope: RequestedScope): void {
+  if (!membershipMatchesScope(membership, scope)) {
+    const error = new Error("Organisation or workspace scope mismatch.") as Error & { statusCode: number; code: string };
+    error.statusCode = 403;
+    error.code = "FORBIDDEN_SCOPE";
+    throw error;
+  }
+}
+
+export function assertPermission(permissions: readonly string[], permission: string): void {
+  if (!hasPermission(permissions, permission)) {
+    const error = new Error("You do not have permission to perform this action.") as Error & { statusCode: number; code: string };
+    error.statusCode = 403;
+    error.code = "FORBIDDEN_PERMISSION";
+    throw error;
+  }
+}

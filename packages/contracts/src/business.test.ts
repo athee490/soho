@@ -17,6 +17,13 @@ describe("GST and money calculations", () => {
     expect(formatMinorUnits(result.totalMinor)).toBe("1061.99");
   });
 
+  it("keeps zero-rated treatment tax-free and separate from exempt tax coding", () => {
+    const result = calculateTaxLine({ quantity: 1, unitPrice: "100.00", taxRate: 18, taxType: "ZERO_RATED" });
+    expect(formatMinorUnits(result.taxableMinor)).toBe("100.00");
+    expect(formatMinorUnits(result.taxMinor)).toBe("0.00");
+    expect(formatMinorUnits(result.totalMinor)).toBe("100.00");
+  });
+
   it("aggregates per-line rounded totals and rejects an empty invoice", () => {
     const result = calculateInvoiceTotals([{ quantity: 1, unitPrice: "10.01", taxRate: 5, taxType: "IGST" }, { quantity: 2, unitPrice: "5.00", taxRate: 0, taxType: "EXEMPT" }]);
     expect(formatMinorUnits(result.totalMinor)).toBe("20.51");
