@@ -1,0 +1,295 @@
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { ArrowRight, Bell, BookOpen, Boxes, CalendarDays, ChartColumn, ChevronDown, CircleHelp, ContactRound, FileText, FolderKanban, FolderOpen, Headphones, Home, LogOut, Mail, Menu, MessageCircle, Plus, Search, Settings, ShieldCheck, UsersRound, X } from "lucide-react";
+import type { DemoState, ModuleKey, OrgContext, RoleKey } from "@soho/contracts";
+import { calculateInvoiceTotals, formatMinorUnits, hasPermission, parseMoneyToMinor, validateBalancedJournal } from "@soho/contracts/business";
+import { DEMO_STATE } from "./demo-data";
+import { PageTitle, StatusPill } from "./components";
+import { RecordDialog } from "./record-dialog";
+import { HomeScreen } from "./modules/home";
+import { BooksScreen } from "./modules/books";
+import { CrmScreen } from "./modules/crm";
+import { PeopleScreen } from "./modules/people";
+import { InventoryScreen } from "./modules/inventory";
+import { DeskScreen } from "./modules/desk";
+import { ProjectsScreen } from "./modules/projects";
+import { CliqScreen } from "./modules/cliq";
+import { MailScreen } from "./modules/mail";
+import { SettingsScreen } from "./modules/settings";
+import type { CollectionKey, ScreenActions } from "./modules/types";
+
+const STORAGE_KEY = "soho-one-demo-state-v1";
+const ORG_KEY = "soho-one-demo-org-v1";
+const ROLE_KEY = "soho-one-demo-role-v1";
+const roles: { id: RoleKey; label: string }[] = [{ id: "super_admin", label: "Super Admin" }, { id: "admin", label: "Admin" }, { id: "manager", label: "Manager" }, { id: "accountant", label: "Accountant" }, { id: "sales", label: "Sales" }, { id: "employee", label: "Employee" }, { id: "support_agent", label: "Support Agent" }, { id: "viewer", label: "Viewer" }];
+const rolePermissions: Record<RoleKey, string[]> = {
+  super_admin: ["*"], admin: ["*"], manager: ["home:read", "books:read", "crm:read", "people:read", "inventory:read", "desk:read", "projects:read", "cliq:read", "mail:read", "reports:read", "calendar:read", "files:read", "settings:read"], accountant: ["home:read", "books:read", "inventory:read", "reports:read", "files:read"], sales: ["home:read", "books:read", "crm:read", "projects:read", "cliq:read", "mail:read", "calendar:read", "files:read"], employee: ["home:read", "people:read", "projects:read", "cliq:read", "mail:read", "calendar:read", "files:read"], support_agent: ["home:read", "crm:read", "desk:read", "cliq:read", "mail:read", "calendar:read", "files:read"], viewer: ["home:read", "books:read", "crm:read", "people:read", "inventory:read", "desk:read", "projects:read", "cliq:read", "mail:read", "reports:read", "calendar:read", "files:read"],
+};
+type NavItem = { id: ModuleKey; label: string; icon: typeof Home; group: "Main" | "Workspace" | "Admin" };
+const nav: NavItem[] = [
+  { id: "home", label: "Home", icon: Home, group: "Main" }, { id: "books", label: "Soho Books", icon: BookOpen, group: "Main" }, { id: "crm", label: "Soho CRM", icon: ContactRound, group: "Main" }, { id: "people", label: "Soho People", icon: UsersRound, group: "Main" }, { id: "inventory", label: "Soho Inventory", icon: Boxes, group: "Main" }, { id: "desk", label: "Soho Desk", icon: Headphones, group: "Main" }, { id: "projects", label: "Soho Projects", icon: FolderKanban, group: "Main" }, { id: "cliq", label: "Soho Cliq", icon: MessageCircle, group: "Main" }, { id: "mail", label: "Soho Mail", icon: Mail, group: "Main" }, { id: "reports", label: "Reports", icon: ChartColumn, group: "Workspace" }, { id: "calendar", label: "Calendar", icon: CalendarDays, group: "Workspace" }, { id: "files", label: "Files", icon: FolderOpen, group: "Workspace" }, { id: "settings", label: "Settings", icon: Settings, group: "Admin" },
+];
+const moduleNames: Record<ModuleKey, string> = { home: "Home", books: "Soho Books", crm: "Soho CRM", people: "Soho People", inventory: "Soho Inventory", desk: "Soho Desk", projects: "Soho Projects", cliq: "Soho Cliq", mail: "Soho Mail", reports: "Reports", calendar: "Calendar", files: "Files", settings: "Settings" };
+const blankState = (): DemoState => ({ parties: [], items: [], invoices: [], estimates: [], bills: [], expenses: [], payments: [], journals: [], leads: [], deals: [], employees: [], leaveRequests: [], movements: [], purchaseOrders: [], tickets: [], projects: [], tasks: [], messages: [], mail: [], audit: [] });
+const iso = () => new Date().toISOString();
+const newId = () => globalThis.crypto?.randomUUID?.() ?? `soho-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+const money = (value: string | number) => new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 }).format(Number(value));
+function loadState(): DemoState { try { const stored = localStorage.getItem(STORAGE_KEY); if (stored) return { ...DEMO_STATE, ...JSON.parse(stored) as Partial<DemoState> }; } catch { /* use deterministic demo data if local storage is unavailable */ } return structuredClone(DEMO_STATE); }
+function currentRole(): RoleKey { try { const value = localStorage.getItem(ROLE_KEY) as RoleKey | null; return value && roles.some(role => role.id === value) ? value : "super_admin"; } catch { return "super_admin"; } }
+function displayInitials(name: string) { return name.split(/\s+/).map(part => part[0]).slice(0, 2).join("").toUpperCase(); }
+function safeCsv(value: unknown): string { let text = value == null ? "" : typeof value === "object" ? JSON.stringify(value) : String(value); if (/^[=+@\-]/.test(text)) text = `'${text}`; return `"${text.replaceAll('"', '""')}"`; }
+
+export default function App() {
+  const [data, setData] = useState<DemoState>(loadState);
+  const [active, setActive] = useState<ModuleKey>("home");
+  const [orgId, setOrgId] = useState(() => { try { return localStorage.getItem(ORG_KEY) ?? "demo-soho-india"; } catch { return "demo-soho-india"; } });
+  const [role, setRole] = useState<RoleKey>(currentRole);
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [dialog, setDialog] = useState<{ module: ModuleKey; entity: string } | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchText, setSearchText] = useState("");
+  const [toast, setToast] = useState("");
+  const permissions = rolePermissions[role];
+  const scopedData = useMemo(() => orgId === "demo-soho-india" ? data : blankState(), [data, orgId]);
+  const allowed = (module: ModuleKey) => role === "super_admin" || hasPermission(permissions, `${module}:read`);
+  const navItems = nav.filter(item => allowed(item.id));
+  const orgContext: OrgContext = { organisationId: orgId, organisationName: orgId === "demo-soho-india" ? "Soho One Demo Pvt. Ltd." : "Northstar Operations (empty demo)", workspaceId: `${orgId}-workspace`, workspaceName: orgId === "demo-soho-india" ? "Bengaluru workspace" : "Mumbai workspace", branchId: "branch-demo", branchName: "Head office", currency: "INR", timeZone: "Asia/Kolkata", role, permissions };
+
+  useEffect(() => { try { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); } catch { setToast("Browser storage is unavailable; demo changes will not persist after refresh."); } }, [data]);
+  useEffect(() => { try { localStorage.setItem(ORG_KEY, orgId); } catch { /* storage is optional in demo mode */ } }, [orgId]);
+  useEffect(() => { try { localStorage.setItem(ROLE_KEY, role); } catch { /* storage is optional in demo mode */ } }, [role]);
+  useEffect(() => { if (!toast) return; const timer = window.setTimeout(() => setToast(""), 3200); return () => window.clearTimeout(timer); }, [toast]);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") { event.preventDefault(); setSearchOpen(true); setSearchText(""); }
+      if (event.key === "Escape") { setSearchOpen(false); setDialog(null); setProfileOpen(false); setMobileOpen(false); }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+  useEffect(() => { if (!allowed(active)) setActive("home"); }, [active, role]);
+
+  const showToast = (message: string) => setToast(message);
+  const patch = (collection: CollectionKey, id: string, changes: Record<string, unknown>) => {
+    setData(previous => {
+      const rows = previous[collection] as unknown as Record<string, unknown>[];
+      const current = rows.find(row => row.id === id);
+      if (!current) return previous;
+      const updated = rows.map(row => row.id === id ? { ...row, ...changes, updatedAt: iso() } : row);
+      const event = { id: newId(), organisationId: orgContext.organisationId, actor: "Priya Menon", action: "updated", entity: String(collection), entityId: id, occurredAt: iso(), summary: `Updated ${String(collection)} record ${id.slice(-6)}` };
+      return { ...previous, [collection]: updated, audit: [event, ...previous.audit].slice(0, 100) } as DemoState;
+    });
+  };
+  const create = (module: ModuleKey, entity: string, values: Record<string, unknown>) => {
+    try {
+      if (!allowed(module) || role === "viewer") throw new Error("Your demo role is read-only for this workspace action.");
+      const stamp = iso();
+      const base = { id: newId(), organisationId: orgContext.organisationId, createdAt: stamp, updatedAt: stamp };
+      const audit = (recordEntity: string, summary: string) => ({ id: newId(), organisationId: orgContext.organisationId, actor: "Priya Menon", action: "created", entity: recordEntity, entityId: base.id, occurredAt: stamp, summary });
+      if (module === "books" && entity === "invoice") {
+        const item = data.items.find(candidate => candidate.name === String(values.item));
+        if (!item) throw new Error("Select an item from the catalogue.");
+        const totals = calculateInvoiceTotals([{ quantity: Number(values.quantity), unitPrice: item.price, taxRate: item.taxRate, taxType: String(values.taxType ?? "CGST_SGST") as "CGST_SGST" | "IGST" | "EXEMPT" }]);
+        const invoice = { ...base, number: `INV-2026-${String(149 + data.invoices.length).padStart(4, "0")}`, customer: String(values.customer), issuedOn: new Date().toISOString().slice(0, 10), dueOn: String(values.dueOn), status: "Draft" as const, subtotal: formatMinorUnits(totals.subtotalMinor), tax: formatMinorUnits(totals.taxMinor), total: formatMinorUnits(totals.totalMinor), paid: "0.00", taxType: String(values.taxType ?? "CGST_SGST") as "CGST_SGST" | "IGST" | "EXEMPT" };
+        setData(previous => ({ ...previous, invoices: [invoice, ...previous.invoices], audit: [audit("Invoice", `Created draft ${invoice.number}`), ...previous.audit] })); showToast(`Draft ${invoice.number} created with calculated tax.`); return;
+      }
+      if (module === "books" && entity === "payment") {
+        const amountMinor = parseMoneyToMinor(String(values.amount));
+        if (amountMinor <= 0n) throw new Error("Payment must be greater than zero.");
+        const invoiceNo = String(values.invoice ?? "Unallocated");
+        const target = data.invoices.find(invoice => invoice.number === invoiceNo);
+        if (target) { const due = parseMoneyToMinor(target.total) - parseMoneyToMinor(target.paid); if (amountMinor > due) throw new Error("Allocation exceeds the invoice balance."); }
+        const amount = formatMinorUnits(amountMinor);
+        const payment = { ...base, reference: `RCPT-2026-${String(119 + data.payments.length).padStart(3, "0")}`, party: String(values.party), direction: "Received" as const, date: String(values.date || new Date().toISOString().slice(0, 10)), method: String(values.method || "NEFT"), amount, allocated: target ? amount : "0.00", status: target ? "Allocated" as const : "Unallocated" as const };
+        setData(previous => ({ ...previous, payments: [payment, ...previous.payments], invoices: target ? previous.invoices.map(invoice => { if (invoice.id !== target.id) return invoice; const nextPaid = parseMoneyToMinor(invoice.paid) + amountMinor; return { ...invoice, paid: formatMinorUnits(nextPaid), status: nextPaid >= parseMoneyToMinor(invoice.total) ? "Paid" as const : "Partially paid" as const }; }) : previous.invoices, audit: [audit("Payment", `Recorded receipt ${payment.reference}`), ...previous.audit] })); showToast(target ? `Payment recorded and allocated to ${invoiceNo}.` : `Receipt ${payment.reference} recorded as unallocated.`); return;
+      }
+      if (module === "books" && entity === "journal") {
+        const validation = validateBalancedJournal([{ account: "Debit control", debit: String(values.debit), credit: "0" }, { account: "Credit control", debit: "0", credit: String(values.credit) }]);
+        if (!validation.valid) throw new Error(validation.error ?? "Journal is not balanced.");
+        const amount = formatMinorUnits(validation.debitMinor);
+        const journal = { ...base, number: `JRN-2026-${String(47 + data.journals.length).padStart(3, "0")}`, date: String(values.date), memo: String(values.memo), status: "Draft" as const, debit: amount, credit: amount };
+        setData(previous => ({ ...previous, journals: [journal, ...previous.journals], audit: [audit("Journal", `Created balanced draft ${journal.number}`), ...previous.audit] })); showToast("Balanced journal draft created; it still requires an authorised review before posting."); return;
+      }
+      if (module === "books" && entity === "estimate") {
+        const estimate = { ...base, number: `EST-2026-${String(40 + data.estimates.length).padStart(3, "0")}`, customer: String(values.customer), date: new Date().toISOString().slice(0, 10), validUntil: String(values.validUntil), status: "Draft" as const, total: formatMinorUnits(parseMoneyToMinor(String(values.total))) };
+        setData(previous => ({ ...previous, estimates: [estimate, ...previous.estimates], audit: [audit("Estimate", `Created ${estimate.number}`), ...previous.audit] })); showToast(`${estimate.number} saved as a draft.`); return;
+      }
+      if (module === "books" && entity === "bill") {
+        const bill = { ...base, number: String(values.number || `BILL-2026-${data.bills.length + 94}`), vendor: String(values.vendor), billDate: new Date().toISOString().slice(0, 10), dueDate: String(values.dueDate), status: "Open" as const, total: formatMinorUnits(parseMoneyToMinor(String(values.total))), paid: "0.00" };
+        setData(previous => ({ ...previous, bills: [bill, ...previous.bills], audit: [audit("Bill", `Created ${bill.number}`), ...previous.audit] })); showToast(`${bill.number} recorded.`); return;
+      }
+      if (module === "books" && entity === "expense") {
+        const amount = formatMinorUnits(parseMoneyToMinor(String(values.amount)));
+        const expense = { ...base, date: new Date().toISOString().slice(0, 10), category: String(values.category || "Other"), description: String(values.description), submittedBy: "Priya Menon", status: "Submitted" as const, amount, tax: formatMinorUnits(parseMoneyToMinor(String(values.tax || "0"))) };
+        setData(previous => ({ ...previous, expenses: [expense, ...previous.expenses], audit: [audit("Expense", `Submitted expense ${expense.description}`), ...previous.audit] })); showToast("Expense claim submitted for review."); return;
+      }
+      if (module === "books" && entity === "customer" || module === "crm" && entity === "account") {
+        const name = String(values.name).trim();
+        if (data.parties.some(party => party.name.toLowerCase() === name.toLowerCase())) throw new Error("A party with this name already exists; review the existing customer record.");
+        const party = { ...base, name, type: "Customer" as const, email: String(values.email ?? ""), phone: String(values.phone ?? ""), gstin: String(values.gstin ?? ""), city: String(values.city ?? ""), balance: "0.00", paymentTerms: String(values.paymentTerms ?? "Net 30") };
+        setData(previous => ({ ...previous, parties: [party, ...previous.parties], audit: [audit("Customer", `Created customer ${party.name}`), ...previous.audit] })); showToast(`${party.name} added to shared customer context.`); return;
+      }
+      if (module === "inventory" && entity === "item" || module === "books" && entity === "item") {
+        const sku = String(values.sku).trim(); if (data.items.some(item => item.sku.toLowerCase() === sku.toLowerCase())) throw new Error("That SKU is already in use.");
+        const item = { ...base, name: String(values.name), sku, kind: String(values.kind || "Product") as "Product" | "Service", unit: "pcs", hsnSac: String(values.hsnSac ?? ""), taxRate: 18, price: formatMinorUnits(parseMoneyToMinor(String(values.price))), cost: formatMinorUnits(parseMoneyToMinor(String(values.cost || "0"))), stock: Number(values.stock || 0), reorderPoint: Number(values.reorderPoint || 0) };
+        setData(previous => ({ ...previous, items: [item, ...previous.items], audit: [audit("Item", `Created catalogue item ${item.sku}`), ...previous.audit] })); showToast(`${item.name} added to the shared catalogue.`); return;
+      }
+      if (module === "crm" && entity === "lead") {
+        if (values.email && data.leads.some(lead => lead.email.toLowerCase() === String(values.email).toLowerCase())) throw new Error("A lead with this email is already in the organisation.");
+        const lead = { ...base, name: String(values.name), company: String(values.company), email: String(values.email ?? ""), source: String(values.source ?? "Website"), owner: String(values.owner ?? "Ananya Shah"), status: "New" as const, score: 35 };
+        setData(previous => ({ ...previous, leads: [lead, ...previous.leads], audit: [audit("Lead", `Created lead ${lead.name}`), ...previous.audit] })); showToast(`${lead.name} added to CRM.`); return;
+      }
+      if (module === "crm" && entity === "deal") {
+        const deal = { ...base, name: String(values.name), account: String(values.account), stage: "Qualification" as const, value: formatMinorUnits(parseMoneyToMinor(String(values.value))), probability: 20, owner: String(values.owner ?? "Ananya Shah"), closeDate: String(values.closeDate || new Date().toISOString().slice(0, 10)) };
+        setData(previous => ({ ...previous, deals: [deal, ...previous.deals], audit: [audit("Deal", `Created deal ${deal.name}`), ...previous.audit] })); showToast(`${deal.name} added to the pipeline.`); return;
+      }
+      if (module === "crm" && entity === "handoff") {
+        const deal = values.deal as DemoState["deals"][number];
+        if (!deal?.id) throw new Error("The deal could not be loaded.");
+        if (data.invoices.some(invoice => invoice.sourceDealId === deal.id)) throw new Error("This deal already has a Books draft invoice.");
+        const customer = data.parties.find(party => party.name.toLowerCase() === deal.account.toLowerCase() && party.type === "Customer");
+        const party = customer ?? { ...base, name: deal.account, type: "Customer" as const, email: "", phone: "", gstin: "", city: "", balance: "0.00", paymentTerms: "Net 30" };
+        const totals = calculateInvoiceTotals([{ quantity: 1, unitPrice: deal.value, taxRate: 18, taxType: "CGST_SGST" }]);
+        const invoice = { ...base, number: `INV-2026-${String(149 + data.invoices.length).padStart(4, "0")}`, customer: party.name, issuedOn: new Date().toISOString().slice(0, 10), dueOn: new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10), status: "Draft" as const, subtotal: formatMinorUnits(totals.subtotalMinor), tax: formatMinorUnits(totals.taxMinor), total: formatMinorUnits(totals.totalMinor), paid: "0.00", taxType: "CGST_SGST" as const, sourceDealId: deal.id };
+        setData(previous => ({ ...previous, parties: customer ? previous.parties : [party, ...previous.parties], invoices: [invoice, ...previous.invoices], deals: previous.deals.map(record => record.id === deal.id ? { ...record, stage: "Won" as const, probability: 100 } : record), audit: [{ id: newId(), organisationId: orgContext.organisationId, actor: "Priya Menon", action: "created", entity: "Books handoff", entityId: invoice.id, occurredAt: stamp, summary: `Created ${invoice.number} from won deal ${deal.name}` }, ...previous.audit] })); showToast(`Books customer matched and ${invoice.number} created as a draft.`); return;
+      }
+      if (module === "crm" && entity === "lead from mail") {
+        const selected = values.selected as DemoState["mail"][number];
+        if (!selected) throw new Error("Select a message first.");
+        if (data.leads.some(lead => lead.email.toLowerCase() === selected.from.toLowerCase())) throw new Error("A lead for this email address already exists.");
+        const lead = { ...base, name: selected.fromName.split(" · ")[0] || selected.from, company: selected.fromName.split(" · ")[1] || "Unspecified", email: selected.from, source: "Connected mail", owner: "Ananya Shah", status: "New" as const, score: 30 };
+        setData(previous => ({ ...previous, leads: [lead, ...previous.leads], audit: [audit("Lead", `Created lead from selected mail`), ...previous.audit] })); showToast("CRM lead created from selected message after duplicate check."); return;
+      }
+      if (module === "people" && entity === "employee") {
+        if (data.employees.some(person => person.email.toLowerCase() === String(values.email).toLowerCase())) throw new Error("This employee email is already assigned.");
+        const employee = { ...base, name: String(values.name), email: String(values.email), title: String(values.title || "Team member"), department: String(values.department || "Operations"), manager: String(values.manager || "Priya Menon"), status: "Active" as const, location: String(values.location || "Bengaluru"), salaryBand: "—" };
+        setData(previous => ({ ...previous, employees: [employee, ...previous.employees], audit: [audit("Employee", `Added employee ${employee.name}`), ...previous.audit] })); showToast(`${employee.name} added to People.`); return;
+      }
+      if (module === "people" && entity === "leave request") {
+        const from = String(values.from); const to = String(values.to); const days = Number(values.days);
+        if (!from || !to || to < from || days <= 0 || days > 20) throw new Error("Check the leave dates and working-day count.");
+        const employee = String(values.employee || "Aditi Kulkarni");
+        const overlap = data.leaveRequests.some(request => request.employee === employee && request.status !== "Rejected" && request.from <= to && from <= request.to);
+        if (overlap) throw new Error("This request overlaps a pending or approved leave record.");
+        const request = { ...base, employee, type: String(values.type || "Casual leave"), from, to, days, status: "Pending" as const, approver: String(values.approver || "Priya Menon") };
+        setData(previous => ({ ...previous, leaveRequests: [request, ...previous.leaveRequests], audit: [audit("Leave request", `Submitted leave request for ${request.employee}`), ...previous.audit] })); showToast("Leave request submitted; no balance is deducted until approval."); return;
+      }
+      if (module === "inventory" && entity === "movement") {
+        const item = data.items.find(record => record.name === String(values.item));
+        if (!item || item.kind !== "Product") throw new Error("Select a tracked product.");
+        const amount = Number(values.quantity); if (!Number.isFinite(amount) || amount <= 0) throw new Error("Quantity must be greater than zero.");
+        const type = String(values.type || "Receipt") as "Receipt" | "Issue" | "Adjustment";
+        const signed = type === "Issue" ? -amount : amount;
+        if (item.stock + signed < 0) throw new Error("This issue would create negative stock. Stock movement was not recorded.");
+        const movement = { ...base, item: item.name, warehouse: String(values.warehouse || "Bengaluru HQ"), type, quantity: signed, reference: String(values.reference || `MOV-${Date.now()}`), reason: String(values.reason), occurredAt: stamp };
+        setData(previous => ({ ...previous, items: previous.items.map(record => record.id === item.id ? { ...record, stock: record.stock + signed } : record), movements: [movement, ...previous.movements], audit: [audit("Stock movement", `${type} ${amount} ${item.unit} of ${item.name}`), ...previous.audit] })); showToast("Stock movement recorded with an audit entry."); return;
+      }
+      if (module === "inventory" && entity === "receipt") {
+        const order = data.purchaseOrders.find(record => record.number === String(values.order)); if (!order) throw new Error("Select a purchase order.");
+        const quantity = Number(values.quantity); const remaining = order.ordered - order.received;
+        if (quantity <= 0 || quantity > remaining) throw new Error("Receipt must be within the remaining purchase-order quantity.");
+        const item = data.items.find(record => record.kind === "Product"); if (!item) throw new Error("Add a tracked catalogue item before receiving stock.");
+        const completed = order.received + quantity >= order.ordered;
+        const movement = { ...base, item: item.name, warehouse: String(values.warehouse || "Bengaluru HQ"), type: "Receipt" as const, quantity, reference: String(values.reference || `GRN-${Date.now()}`), reason: `Partial receipt for ${order.number}`, occurredAt: stamp };
+        setData(previous => ({ ...previous, items: previous.items.map(record => record.id === item.id ? { ...record, stock: record.stock + quantity } : record), purchaseOrders: previous.purchaseOrders.map(record => record.id === order.id ? { ...record, received: record.received + quantity, status: completed ? "Received" as const : "Part received" as const } : record), movements: [movement, ...previous.movements], audit: [audit("Goods receipt", `Received ${quantity} units against ${order.number}`), ...previous.audit] })); showToast(`${quantity} units received; purchase order ${completed ? "closed" : "remains open"}.`); return;
+      }
+      if (module === "inventory" && entity === "purchase order") {
+        const order = { ...base, number: `PO-2026-${String(69 + data.purchaseOrders.length).padStart(3, "0")}`, vendor: String(values.vendor), expectedOn: String(values.expectedOn || ""), status: "Ordered" as const, total: formatMinorUnits(parseMoneyToMinor(String(values.total))), received: 0, ordered: Number(values.ordered) };
+        setData(previous => ({ ...previous, purchaseOrders: [order, ...previous.purchaseOrders], audit: [audit("Purchase order", `Created ${order.number}`), ...previous.audit] })); showToast(`${order.number} created.`); return;
+      }
+      if (module === "desk" && entity === "ticket") {
+        const ticket = { ...base, key: `SD-${285 + data.tickets.length}`, subject: String(values.subject), customer: String(values.customer), requester: String(values.requester), queue: String(values.queue || "Product support"), assignee: String(values.assignee || "Unassigned"), priority: String(values.priority || "Normal") as "Low" | "Normal" | "High" | "Urgent", status: "Open" as const, firstResponseDue: new Date(Date.now() + 4 * 3600000).toISOString(), resolutionDue: new Date(Date.now() + 48 * 3600000).toISOString(), updatedAt: stamp };
+        setData(previous => ({ ...previous, tickets: [ticket, ...previous.tickets], audit: [audit("Ticket", `Created ${ticket.key}`), ...previous.audit] })); showToast(`${ticket.key} added to ${ticket.queue}.`); return;
+      }
+      if (module === "desk" && entity === "ticket from mail") {
+        const selected = values.selected as DemoState["mail"][number]; if (!selected) throw new Error("Select a source email.");
+        if (data.tickets.some(ticket => ticket.sourceMailId === selected.id)) throw new Error("A ticket from this email already exists.");
+        const ticket = { ...base, key: `SD-${285 + data.tickets.length}`, subject: selected.subject, customer: selected.fromName.split(" · ")[1] || "Email requester", requester: selected.from, queue: "Unassigned", assignee: "Unassigned", priority: "Normal" as const, status: "Open" as const, firstResponseDue: new Date(Date.now() + 4 * 3600000).toISOString(), resolutionDue: new Date(Date.now() + 48 * 3600000).toISOString(), updatedAt: stamp, sourceMailId: selected.id };
+        setData(previous => ({ ...previous, tickets: [ticket, ...previous.tickets], audit: [audit("Ticket", `Created ${ticket.key} from selected email`), ...previous.audit] })); showToast(`${ticket.key} created with a source-email reference.`); return;
+      }
+      if (module === "projects" && (entity === "task" || entity === "task from message")) {
+        const sourceMessageId = String(values.sourceMessageId || "");
+        if (sourceMessageId && data.tasks.some(task => (task as DemoState["tasks"][number] & { sourceMessageId?: string }).sourceMessageId === sourceMessageId)) throw new Error("A project task for this message already exists.");
+        const task = { ...base, key: `SOH-${219 + data.tasks.length}`, title: String(values.title), project: String(values.project || "Meridian onboarding"), assignee: String(values.assignee || "Ananya Shah"), status: "Backlog" as const, priority: String(values.priority || "Medium") as "Low" | "Medium" | "High", dueDate: String(values.dueDate || new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10)), estimate: Number(values.estimate || 2), ...(sourceMessageId ? { sourceMessageId } : {}) };
+        setData(previous => ({ ...previous, tasks: [task, ...previous.tasks], audit: [audit("Task", `Created ${task.key}${sourceMessageId ? " from a selected Cliq message" : ""}`), ...previous.audit] })); showToast(`${task.key} created in ${task.project}.`); return;
+      }
+      if (module === "cliq" && entity === "message") {
+        const message = { ...base, channel: String(values.channel), sender: "Priya Menon", text: String(values.text), occurredAt: stamp, threadCount: 0 };
+        setData(previous => ({ ...previous, messages: [...previous.messages, message], audit: [audit("Message", `Added a message to #${message.channel}`), ...previous.audit] })); showToast("Message added to the local demo channel."); return;
+      }
+      if (module === "cliq" && entity === "channel") { showToast(`Channel #${String(values.name)} is ready in the local demo. Private access requires server-side membership checks.`); return; }
+      if (module === "mail" && entity === "send") {
+        const message = { ...base, from: "priya@soho.example", fromName: "Priya Menon", subject: String(values.subject), preview: String(values.body || "Draft message").slice(0, 160), receivedAt: stamp, folder: "Drafts" as const, unread: false };
+        setData(previous => ({ ...previous, mail: [message, ...previous.mail], audit: [audit("Mail draft", `Saved a draft: ${message.subject}`), ...previous.audit] })); showToast("Message saved as a draft. No external email was sent."); return;
+      }
+      if (module === "projects" && entity === "time entry") { showToast("Time entry saved in demo. Approval and billable finance handoff require persisted timesheet rules."); return; }
+      if (module === "crm" && entity === "activity") { showToast(`Activity “${String(values.subject)}” added to the local CRM activity feed.`); return; }
+      showToast(`${entity} is available through its module workflow.`);
+    } catch (error) { showToast(error instanceof Error ? error.message : "Could not complete that workspace action."); }
+  };
+  const exportRows = (filename: string, rows: Record<string, unknown>[]) => {
+    if (role === "viewer") { showToast("Exports require a role with explicit export permission."); return; }
+    if (!rows.length) { showToast("There are no records to export."); return; }
+    const columns = Array.from(new Set(rows.flatMap(row => Object.keys(row))));
+    const csv = [columns.map(safeCsv).join(","), ...rows.map(row => columns.map(column => safeCsv(row[column])).join(","))].join("\r\n");
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    const anchor = document.createElement("a"); anchor.href = url; anchor.download = filename; anchor.click(); URL.revokeObjectURL(url); showToast(`${filename} downloaded.`);
+  };
+  const actions: ScreenActions = { create, patch, toast: showToast, exportRows, openCreate: (module, entity) => setDialog({ module, entity }) };
+  const openQuickCreate = () => { const entity = active === "crm" ? "lead" : active === "people" ? "leave request" : active === "inventory" ? "item" : active === "desk" ? "ticket" : active === "projects" ? "task" : active === "cliq" ? "channel" : active === "mail" ? "compose" : "invoice"; const module = ["home", "reports", "calendar", "files", "settings"].includes(active) ? "books" : active; setDialog({ module, entity }); };
+
+  const searchRecords = useMemo(() => {
+    const records: { module: ModuleKey; title: string; detail: string; id: string }[] = [];
+    if (allowed("books")) { scopedData.invoices.forEach(row => records.push({ module: "books", title: row.number, detail: `${row.customer} · ${money(row.total)}`, id: row.id })); scopedData.parties.forEach(row => records.push({ module: "books", title: row.name, detail: `${row.type} · ${row.city}`, id: row.id })); }
+    if (allowed("crm")) { scopedData.leads.forEach(row => records.push({ module: "crm", title: row.name, detail: `${row.company} · ${row.status}`, id: row.id })); scopedData.deals.forEach(row => records.push({ module: "crm", title: row.name, detail: `${row.account} · ${row.stage}`, id: row.id })); }
+    if (allowed("people")) scopedData.employees.forEach(row => records.push({ module: "people", title: row.name, detail: `${row.title} · ${row.department}`, id: row.id }));
+    if (allowed("desk")) scopedData.tickets.forEach(row => records.push({ module: "desk", title: row.key, detail: row.subject, id: row.id }));
+    if (allowed("projects")) scopedData.tasks.forEach(row => records.push({ module: "projects", title: row.key, detail: row.title, id: row.id }));
+    if (allowed("inventory")) scopedData.items.forEach(row => records.push({ module: "inventory", title: row.name, detail: `${row.sku} · ${row.stock} on hand`, id: row.id }));
+    if (allowed("mail")) scopedData.mail.forEach(row => records.push({ module: "mail", title: row.subject, detail: row.fromName, id: row.id }));
+    return records;
+  }, [scopedData, role]);
+  const searchResults = searchRecords.filter(record => `${record.title} ${record.detail}`.toLowerCase().includes(searchText.toLowerCase())).slice(0, 8);
+
+  return <div className="app-shell">
+    <aside className={`sidebar ${mobileOpen ? "mobile-open" : ""}`} aria-label="Main navigation">
+      <div className="brand"><div className="brand-mark">SO</div><div><div className="brand-name">soho one</div><div className="brand-sub">BUSINESS WORKSPACE</div></div><button className="icon-button" style={{ marginLeft: "auto" }} onClick={() => setMobileOpen(false)} aria-label="Close navigation"><X /></button></div>
+      <label className="side-section" htmlFor="organisation-select">Organisation</label><div style={{ position: "relative", margin: "0 2px 18px" }}><div className="org-switch" style={{ margin: 0, width: "100%" }}><div className="org-avatar">{orgId === "demo-soho-india" ? "SO" : "NO"}</div><div className="org-label"><strong>{orgContext.organisationName}</strong><span>{orgContext.workspaceName}</span></div><ChevronDown size={13} color="#8491a2" /></div><select id="organisation-select" className="select-control" value={orgId} onChange={event => { setOrgId(event.target.value); setActive("home"); setMobileOpen(false); }} aria-label="Switch organisation" style={{ position: "absolute", inset: 0, width: "100%", opacity: 0, cursor: "pointer" }}><option value="demo-soho-india">Soho One Demo Pvt. Ltd.</option><option value="demo-northstar">Northstar Operations (empty demo)</option></select></div>
+      {(["Main", "Workspace", "Admin"] as const).map(group => <div key={group}><div className="side-section" style={{ marginTop: group === "Main" ? 0 : 16 }}>{group === "Main" ? "Workspace" : group}</div><nav className="nav-list">{navItems.filter(item => item.group === group).map(item => <button key={item.id} className={`nav-item ${active === item.id ? "active" : ""}`} onClick={() => { setActive(item.id); setMobileOpen(false); }} aria-current={active === item.id ? "page" : undefined}><item.icon aria-hidden="true" /><span>{item.label}</span>{item.id === "desk" && scopedData.tickets.filter(ticket => ticket.priority === "Urgent" && !["Resolved", "Closed"].includes(ticket.status)).length > 0 && <span className="nav-count">1</span>}</button>)}</nav></div>)}
+      <div className="sidebar-spacer" /><div className="sidebar-footer"><button className="nav-item" onClick={() => showToast("Help centre documentation is available in docs/.")}><CircleHelp /><span>Help & support</span></button><div className="user-switch"><div className="avatar">PM</div><div className="user-meta"><strong>Priya Menon</strong><span>{roles.find(item => item.id === role)?.label} · demo</span></div><button className="icon-button" aria-label="Profile and demo role" onClick={() => setProfileOpen(open => !open)}><ChevronDown /></button></div>{profileOpen && <div className="card" style={{ position: "absolute", bottom: 75, left: 15, width: 228, padding: 12, zIndex: 50 }}><div className="eyebrow">Preview access role</div><select className="select-control" value={role} onChange={event => setRole(event.target.value as RoleKey)} style={{ width: "100%" }}>{roles.map(item => <option value={item.id} key={item.id}>{item.label}</option>)}</select><div className="project-meta" style={{ marginTop: 8, lineHeight: 1.6 }}>Demo only · server-side authorization is required in deployment.</div><button className="button small" style={{ marginTop: 8, width: "100%", justifyContent: "center" }} onClick={() => { setProfileOpen(false); showToast("Demo session ended locally."); }}><LogOut size={13} />End demo</button></div>}</div>
+    </aside>
+    {mobileOpen && <button aria-label="Close navigation overlay" onClick={() => setMobileOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 15, background: "rgba(12,27,48,.28)", border: 0 }} />}
+    <div className="main-wrap">
+      <header className="topbar"><button className="icon-button mobile-menu" aria-label="Open navigation" onClick={() => setMobileOpen(true)}><Menu /></button><button className="search-trigger" onClick={() => { setSearchOpen(true); setSearchText(""); }}><Search /><span className="search-label">Search invoices, leads, employees, tasks…</span><span className="shortcut">⌘ K</span></button><div className="top-actions"><button className="quick-create" onClick={openQuickCreate}><Plus />Quick create</button><button className="icon-button" aria-label="Notifications" onClick={() => showToast("You are all caught up in this demo workspace.")}><Bell /><span className="notification-dot" /></button><button className="icon-button" aria-label="Organisation context" onClick={() => showToast(`${orgContext.organisationName} · ${orgContext.workspaceName} · ${orgContext.role.replaceAll("_", " ")}`)}><ShieldCheck /></button></div></header>
+      <main className="content" id="main-content">{orgId !== "demo-soho-india" && <div className="subtle-note" style={{ marginBottom: 17 }}><ShieldCheck /><div><strong>Empty organisation demo.</strong> This workspace has no seed records. Switch back to Soho One Demo to view synthetic Indian demo data.</div></div>}
+        {active === "home" && <HomeScreen data={scopedData} actions={actions} />}
+        {active === "books" && <BooksScreen data={scopedData} actions={actions} />}
+        {active === "crm" && <CrmScreen data={scopedData} actions={actions} />}
+        {active === "people" && <PeopleScreen data={scopedData} actions={actions} />}
+        {active === "inventory" && <InventoryScreen data={scopedData} actions={actions} />}
+        {active === "desk" && <DeskScreen data={scopedData} actions={actions} />}
+        {active === "projects" && <ProjectsScreen data={scopedData} actions={actions} />}
+        {active === "cliq" && <CliqScreen data={scopedData} actions={actions} />}
+        {active === "mail" && <MailScreen data={scopedData} actions={actions} />}
+        {active === "settings" && <SettingsScreen data={scopedData} actions={actions} />}
+        {active === "reports" && <ReportsScreen data={scopedData} actions={actions} />}
+        {active === "calendar" && <CalendarScreen data={scopedData} />}
+        {active === "files" && <FilesScreen actions={actions} />}
+      </main>
+    </div>
+    {dialog && <RecordDialog module={dialog.module} entity={dialog.entity} data={scopedData} onClose={() => setDialog(null)} onSave={values => { create(dialog.module, dialog.entity, values); setDialog(null); }} />}
+    {searchOpen && <div className="modal-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) setSearchOpen(false); }}><section className="modal" role="dialog" aria-modal="true" aria-label="Global search" style={{ maxWidth: 620, alignSelf: "start", marginTop: "10vh", padding: 12 }}><label className="field-search" style={{ width: "100%", height: 43 }}><Search /><input autoFocus value={searchText} onChange={event => setSearchText(event.target.value)} placeholder="Search authorised workspace records…" aria-label="Search authorised workspace records" /><button className="icon-button" style={{ width: 25, height: 25 }} onClick={() => setSearchOpen(false)} aria-label="Close search"><X /></button></label><div style={{ padding: "9px 2px 4px" }}>{searchText.trim() === "" ? <div className="empty-state" style={{ padding: 22 }}>Search is scoped to your current organisation and visible modules. Try a customer, invoice, ticket or task.</div> : searchResults.length === 0 ? <div className="empty-state">No authorised records matched “{searchText}”.</div> : searchResults.map(result => <button key={`${result.module}-${result.id}`} className="panel-list-row" style={{ width: "100%", border: 0, background: "transparent", textAlign: "left", cursor: "pointer", padding: "11px 8px" }} onClick={() => { setActive(result.module); setSearchOpen(false); }}><span><strong>{result.title}</strong><span>{result.detail}</span></span><span className="tag">{moduleNames[result.module]}</span></button>)}</div><div className="project-meta" style={{ padding: "8px 8px 2px" }}>Press Esc to close · ⌘K to open</div></section></div>}
+    {toast && <div className="toast" role="status">{toast}</div>}
+  </div>;
+}
+
+function ReportsScreen({ data, actions }: { data: DemoState; actions: ScreenActions }) {
+  return <><PageTitle eyebrow="Shared workspace" title="Reports" description="Operational summaries from module-owned business records." actions={<button className="button" onClick={() => actions.exportRows("workspace-summary.csv", [{ invoices: data.invoices.length, leads: data.leads.length, employees: data.employees.length, openTickets: data.tickets.filter(ticket => !["Resolved", "Closed"].includes(ticket.status)).length, activeProjects: data.projects.length }])}><FileText />Export summary</button>} /><div className="grid report-grid">{[{ title: "Books", value: `${data.invoices.length} invoices`, detail: "Receivables, payables, sales, expenses and GST-oriented summaries." }, { title: "CRM", value: `${data.deals.length} deals`, detail: "Weighted pipeline, stage ageing and sales activity." }, { title: "People", value: `${data.employees.length} employees`, detail: "Headcount, attendance, leave and payroll-lite estimates." }, { title: "Inventory", value: `${data.items.length} catalogue items`, detail: "Stock ledger, valuation and reorder signals." }, { title: "Desk", value: `${data.tickets.length} tickets`, detail: "Backlog, SLA attention, first response and resolution metrics." }, { title: "Projects", value: `${data.projects.length} projects`, detail: "Task status, overdue work, milestones and approved time." }].map(item => <div className="card report-card" key={item.title}><h3>{item.title}</h3><div className="report-kpi">{item.value}</div><p>{item.detail}</p><button className="text-link" onClick={() => actions.toast(`${item.title} report opened.`)}>Open report <ArrowRight /></button></div>)}</div></>;
+}
+function CalendarScreen({ data }: { data: DemoState }) {
+  const events = [...data.leaveRequests.map(request => ({ id: request.id, date: request.from, label: `${request.employee} · ${request.type}`, kind: "Leave" })), ...data.tasks.map(task => ({ id: task.id, date: task.dueDate, label: `${task.key} · ${task.title}`, kind: "Task due" }))].sort((a, b) => a.date.localeCompare(b.date));
+  return <><PageTitle eyebrow="Shared workspace" title="Calendar" description="A permission-aware calendar view for tasks, leave and shared milestones." /><section className="card table-card"><div className="table-card-header"><div><h2 className="card-title">Upcoming work</h2><p className="card-subtitle">Sample dates are rendered in the organisation's Asia/Kolkata timezone.</p></div></div>{events.length === 0 ? <div className="empty-state">No upcoming calendar entries.</div> : <div className="panel-list" style={{ padding: "0 18px" }}>{events.map(event => <div className="panel-list-row" key={event.id}><span><strong>{event.label}</strong><span>{event.date}</span></span><StatusPill value={event.kind} /></div>)}</div>}</section></>;
+}
+function FilesScreen({ actions }: { actions: ScreenActions }) {
+  return <><PageTitle eyebrow="Shared workspace" title="Files" description="Attachments are designed to live in organisation-scoped object storage, not in database rows." actions={<button className="button primary" onClick={() => actions.toast("File upload requires configured S3-compatible storage, size limits and access policy.")}>Upload file</button>} /><div className="grid report-grid">{[{ title: "Invoice documents", detail: "PDF-ready invoices and customer attachments." }, { title: "People documents", detail: "Restricted employee files and reviewed payslip outputs." }, { title: "Project files", detail: "Project documents with membership-based access." }].map(item => <div className="card report-card" key={item.title}><h3>{item.title}</h3><p>{item.detail}</p><StatusPill value="Storage not configured" tone="orange" /></div>)}</div><div style={{ marginTop: 14 }} className="subtle-note"><FolderOpen /><div><strong>Safe file boundary:</strong> production upload/download paths need tenant-scoped authorization, generated storage keys, content type/size checks and safe download headers.</div></div></>;
+}
