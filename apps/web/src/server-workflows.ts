@@ -107,7 +107,18 @@ export async function persistCreate(module: ModuleKey, entity: string, values: R
     const selected = values.selected as DemoState["mail"][number];
     targetEntity = "ticket"; data = { subject: selected?.subject, customer: selected?.fromName.split(" · ")[1] || "Email requester", requester: selected?.from, queue: "unassigned", assignee: "Unassigned", priority: "normal", status: "open", firstResponseDue: new Date(Date.now() + 4 * 3600000).toISOString(), resolutionDue: new Date(Date.now() + 48 * 3600000).toISOString(), sourceMailId: selected?.id };
   } else if (module === "projects" && entity === "task") {
-    targetEntity = "task"; data = { title: String(values.title), project: String(values.project ?? "Unassigned project"), assignee: String(values.assignee ?? "Unassigned"), status: "Open", priority: String(values.priority ?? "Medium"), dueDate: String(values.dueDate ?? new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10)), estimate: Number(values.estimate ?? 0) };
+    const project = workspace.projects.find(candidate => candidate.id === String(values.project) || candidate.name === String(values.project));
+    if (!project) throw new Error("Select a project in this workspace.");
+    targetEntity = "task"; data = { title: String(values.title), project: project.name, projectId: project.id, assignee: String(values.assignee ?? "Unassigned"), status: "Open", priority: String(values.priority ?? "Medium"), dueDate: String(values.dueDate ?? new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10)), estimate: Number(values.estimate ?? 0) };
+  } else if (module === "projects" && entity === "milestone") {
+    const project = workspace.projects.find(candidate => candidate.id === String(values.project) || candidate.name === String(values.project));
+    if (!project) throw new Error("Select a project in this workspace.");
+    targetEntity = "milestone"; data = { projectId: project.id, project: project.name, title: String(values.title), dueDate: String(values.dueDate), status: String(values.status ?? "Planned"), owner: String(values.owner ?? "") };
+  } else if (module === "projects" && entity === "time entry") {
+    const task = workspace.tasks.find(candidate => candidate.id === String(values.task) || candidate.key === String(values.task));
+    if (!task) throw new Error("Select a task in this workspace.");
+    const hours = Number(values.hours); if (!Number.isFinite(hours) || hours <= 0) throw new Error("Enter a positive number of hours.");
+    targetEntity = "timeEntry"; data = { taskId: task.id, task: task.title, user: "Workspace member", hours, date: String(values.date), notes: String(values.notes ?? ""), status: "Submitted", billable: true };
   } else if (module === "projects" && entity === "task from message") {
     const { sourceMessageId: _sourceMessageId, ...rest } = values; targetEntity = "task"; data = { ...rest, status: "Open", sourceMessageId: values.sourceMessageId };
   } else if (module === "cliq" && entity === "message") {

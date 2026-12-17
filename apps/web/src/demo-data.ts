@@ -115,11 +115,21 @@ export const DEMO_STATE: DemoState = {
     { ...base("project-2"), key: "PRJ-23", name: "Inventory workspace refresh", owner: "Karan Rao", customer: "Internal", status: "At risk", progress: 42, dueDate: "2026-12-29", members: 4 },
     { ...base("project-3"), key: "PRJ-22", name: "Support portal rollout", owner: "Rohan Das", customer: "Internal", status: "On track", progress: 84, dueDate: "2027-01-08", members: 6 },
   ],
+  milestones: [
+    { ...base("milestone-1"), projectId: "project-1", project: "Meridian onboarding", title: "Customer kickoff", dueDate: "2026-12-18", status: "Complete", owner: "Ananya Shah" },
+    { ...base("milestone-2"), projectId: "project-2", project: "Inventory workspace refresh", title: "Import validation", dueDate: "2026-12-23", status: "In progress", owner: "Karan Rao" },
+    { ...base("milestone-3"), projectId: "project-1", project: "Meridian onboarding", title: "Pilot review", dueDate: "2027-01-05", status: "Planned", owner: "Rohan Das" },
+  ],
   tasks: [
     { ...base("task-1"), key: "SOH-218", title: "Review GST export column mapping", project: "Inventory workspace refresh", assignee: "Karan Rao", status: "In progress", priority: "High", dueDate: "2026-12-18", estimate: 4 },
     { ...base("task-2"), key: "SOH-217", title: "Confirm onboarding checklist with customer", project: "Meridian onboarding", assignee: "Ananya Shah", status: "Review", priority: "Medium", dueDate: "2026-12-19", estimate: 2 },
     { ...base("task-3"), key: "SOH-216", title: "Publish support macros for billing", project: "Support portal rollout", assignee: "Kabir Iyer", status: "Done", priority: "Low", dueDate: "2026-12-15", estimate: 1 },
     { ...base("task-4"), key: "SOH-215", title: "Map warehouse transfer approvals", project: "Inventory workspace refresh", assignee: "Rohan Das", status: "Backlog", priority: "Medium", dueDate: "2026-12-23", estimate: 3 },
+  ],
+  timeEntries: [
+    { ...base("time-1"), taskId: "task-2", task: "Meridian kickoff preparation", user: "Ananya Shah", hours: 2.5, date: "2026-12-16", notes: "Prepared the customer kickoff checklist.", status: "Approved", billable: true },
+    { ...base("time-2"), taskId: "task-1", task: "Import mapping review", user: "Karan Rao", hours: 4, date: "2026-12-16", notes: "Reviewed GST and warehouse import mappings.", status: "Submitted", billable: true },
+    { ...base("time-3"), taskId: "task-3", task: "Support workflow review", user: "Kabir Iyer", hours: 1.5, date: "2026-12-15", notes: "Validated support macros and escalation notes.", status: "Approved", billable: false },
   ],
   messages: [
     { ...base("msg-1"), channel: "general", sender: "Priya Menon", text: "Morning team — the year-end workspace review is on the calendar for Thursday.", occurredAt: "2026-12-16T08:34:00.000Z", threadCount: 3 },

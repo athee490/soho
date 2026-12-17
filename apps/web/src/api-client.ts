@@ -37,7 +37,7 @@ export const apiClient = {
 };
 
 export async function loadWorkspace(scope: ApiScope): Promise<DemoState> {
-  const blank: DemoState = { parties: [], items: [], warehouses: [], invoices: [], estimates: [], bills: [], expenses: [], payments: [], journals: [], leads: [], contacts: [], deals: [], activities: [], employees: [], departments: [], attendance: [], payrollLite: [], leaveRequests: [], movements: [], purchaseOrders: [], tickets: [], comments: [], projects: [], tasks: [], messages: [], mail: [], audit: [] };
+  const blank: DemoState = { parties: [], items: [], warehouses: [], invoices: [], estimates: [], bills: [], expenses: [], payments: [], journals: [], leads: [], contacts: [], deals: [], activities: [], employees: [], departments: [], attendance: [], payrollLite: [], leaveRequests: [], movements: [], purchaseOrders: [], tickets: [], comments: [], projects: [], milestones: [], tasks: [], timeEntries: [], messages: [], mail: [], audit: [] };
   const modules = ["books", "crm", "people", "inventory", "desk", "projects", "cliq", "mail"];
   const recordsByModule = await Promise.all(modules.map(async module => {
     try { return await apiClient.list(module, scope); } catch (error) { if (error instanceof Error && /permission|forbidden/i.test(error.message)) return []; throw error; }
@@ -94,7 +94,9 @@ export async function loadWorkspace(scope: ApiScope): Promise<DemoState> {
     tickets: select("desk", "ticket") as unknown as DemoState["tickets"],
     comments: select("desk", "comment") as unknown as DemoState["comments"],
     projects: select("projects", "project") as unknown as DemoState["projects"],
+    milestones: select("projects", "milestone") as unknown as DemoState["milestones"],
     tasks: select("projects", "task") as unknown as DemoState["tasks"],
+    timeEntries: select("projects", "timeEntry") as unknown as DemoState["timeEntries"],
     messages: select("cliq", "message") as unknown as DemoState["messages"],
     mail: select("mail", "mailMessage") as unknown as DemoState["mail"],
     audit: auditRows,
