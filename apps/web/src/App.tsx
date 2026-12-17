@@ -20,8 +20,9 @@ import { apiClient, loadWorkspace, type ApiScope, type Membership, type SessionI
 import { LoginScreen } from "./login-screen";
 import { persistCreate, persistPatch, refreshWorkspace } from "./server-workflows";
 import { NotificationsPanel, QuickCreatePanel } from "./global-actions";
+import { assertProductionAuthMode, SERVER_MODE } from "./runtime-mode";
 
-const SERVER_MODE = import.meta.env.VITE_AUTH_MODE === "server";
+assertProductionAuthMode();
 const STORAGE_KEY = "soho-one-demo-state-v1";
 const ORG_KEY = "soho-one-demo-org-v1";
 const ROLE_KEY = "soho-one-demo-role-v1";

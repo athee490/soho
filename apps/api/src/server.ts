@@ -12,6 +12,7 @@ import { calculateInvoiceTotals, canTransitionInvoice, formatMinorUnits, parseMo
 import { ensureTransferAvailable, validateCreateRecord, validateStockTransfer } from "./record-rules.js";
 import { createFixedWindowLimiter } from "./rate-limit.js";
 import { validateUpdateRecord } from "./update-rules.js";
+import { makeCursor, pageSizeSchema, parseCursor } from "./pagination.js";
 
 const app = express();
 const port = Number(process.env.PORT ?? 8080);
@@ -51,11 +52,12 @@ app.get("/api/v1/records", authenticate, requireTenant, async (request, response
     const entity = request.query.entity ? String(request.query.entity) : undefined;
     if (module === "people" && entity === "payrollLite") assertPermission(ROLE_PERMISSIONS[tenant.membership.role], "people:payroll-read");
     const canReadPayroll = ROLE_PERMISSIONS[tenant.membership.role].includes("*") || ROLE_PERMISSIONS[tenant.membership.role].includes("people:payroll-read");
-    const page = z.coerce.number().int().min(1).max(10_000).default(1).parse(request.query.page);
-    const limit = z.coerce.number().int().min(1).max(100).default(25).parse(request.query.limit);
-    const query = `SELECT id::text, module, entity, record_key AS "recordKey", data, version, branch_id AS "branchId", created_at AS "createdAt", updated_at AS "updatedAt" FROM business_records WHERE organisation_id=$1 AND workspace_id=$2 AND module=$3 AND deleted_at IS NULL AND ($4::text IS NULL OR entity=$4) AND (cardinality($5::uuid[]) = 0 OR branch_id IS NULL OR branch_id = ANY($5::uuid[])) ORDER BY updated_at DESC LIMIT $6 OFFSET $7`;
-    const rows = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(query, [tenant.scope.organisationId, tenant.scope.workspaceId, module, entity ?? null, tenant.membership.branchIds, limit, (page - 1) * limit])).rows);
-    response.json({ data: rows.filter(row => canReadPayroll || row.entity !== "payrollLite").map(row => redactRecord(row, tenant.membership.role)), page, limit });
+    const limit = pageSizeSchema.parse(request.query.limit);
+    const cursor = parseCursor(request.query.cursor ? String(request.query.cursor) : undefined);
+    const query = `SELECT id::text, module, entity, record_key AS "recordKey", data, version, branch_id AS "branchId", created_at AS "createdAt", updated_at AS "updatedAt" FROM business_records WHERE organisation_id=$1 AND workspace_id=$2 AND module=$3 AND deleted_at IS NULL AND ($4::text IS NULL OR entity=$4) AND (cardinality($5::uuid[]) = 0 OR branch_id IS NULL OR branch_id = ANY($5::uuid[])) AND ($6::timestamptz IS NULL OR (updated_at,id) < ($6::timestamptz,$7::uuid)) ORDER BY updated_at DESC,id DESC LIMIT $8`;
+    const rows = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(query, [tenant.scope.organisationId, tenant.scope.workspaceId, module, entity ?? null, tenant.membership.branchIds, cursor?.updatedAt ?? null, cursor?.id ?? null, limit + 1])).rows);
+    const pageRows = rows.slice(0, limit);
+    response.json({ data: pageRows.filter(row => canReadPayroll || row.entity !== "payrollLite").map(row => redactRecord(row, tenant.membership.role)), nextCursor: rows.length > limit ? makeCursor(pageRows.at(-1)!.updatedAt, pageRows.at(-1)!.id) : null, limit });
   } catch (error) { next(error); }
 });
 
@@ -352,9 +354,12 @@ app.get("/api/v1/search", authenticate, requireTenant, async (request, response,
     const tenant = request.tenant!;
     const q = searchSchema.parse(request.query.q);
     const allowed = [...modules].filter(module => ROLE_PERMISSIONS[tenant.membership.role].includes("*") || ROLE_PERMISSIONS[tenant.membership.role].includes(`${module}:read`));
-    const rows = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(`SELECT id::text, module, entity, record_key AS "recordKey", data, updated_at AS "updatedAt" FROM business_records WHERE organisation_id=$1 AND workspace_id=$2 AND module=ANY($3::text[]) AND deleted_at IS NULL AND data::text ILIKE $4 AND (cardinality($5::uuid[]) = 0 OR branch_id IS NULL OR branch_id = ANY($5::uuid[])) ORDER BY updated_at DESC LIMIT 30`, [tenant.scope.organisationId, tenant.scope.workspaceId, allowed, `%${escapeLike(q)}%`, tenant.membership.branchIds])).rows);
+    const cursor = parseCursor(request.query.cursor ? String(request.query.cursor) : undefined);
+    const limit = pageSizeSchema.parse(request.query.limit);
+    const rows = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(`SELECT id::text, module, entity, record_key AS "recordKey", data, updated_at AS "updatedAt" FROM business_records WHERE organisation_id=$1 AND workspace_id=$2 AND module=ANY($3::text[]) AND deleted_at IS NULL AND data::text ILIKE $4 AND (cardinality($5::uuid[]) = 0 OR branch_id IS NULL OR branch_id = ANY($5::uuid[])) AND ($6::timestamptz IS NULL OR (updated_at,id) < ($6::timestamptz,$7::uuid)) ORDER BY updated_at DESC,id DESC LIMIT $8`, [tenant.scope.organisationId, tenant.scope.workspaceId, allowed, `%${escapeLike(q)}%`, tenant.membership.branchIds, cursor?.updatedAt ?? null, cursor?.id ?? null, limit + 1])).rows);
     const canReadPayroll = ROLE_PERMISSIONS[tenant.membership.role].includes("*") || ROLE_PERMISSIONS[tenant.membership.role].includes("people:payroll-read");
-    response.json({ data: rows.filter(row => canReadPayroll || !(row.module === "people" && row.entity === "payrollLite")).map(row => redactRecord(row, tenant.membership.role)) });
+    const pageRows = rows.slice(0, limit);
+    response.json({ data: pageRows.filter(row => canReadPayroll || !(row.module === "people" && row.entity === "payrollLite")).map(row => redactRecord(row, tenant.membership.role)), nextCursor: rows.length > limit ? makeCursor(pageRows.at(-1)!.updatedAt, pageRows.at(-1)!.id) : null, limit });
   } catch (error) { next(error); }
 });
 
@@ -362,9 +367,11 @@ app.get("/api/v1/audit", authenticate, requireTenant, async (request, response, 
   try {
     const tenant = request.tenant!;
     assertPermission(ROLE_PERMISSIONS[tenant.membership.role], "settings:read");
-    const limit = z.coerce.number().int().min(1).max(100).default(50).parse(request.query.limit);
-    const rows = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(`SELECT id::text, actor_user_id::text AS "actorUserId", action, module, entity, record_id::text AS "recordId", summary, request_id AS "requestId", occurred_at AS "occurredAt" FROM audit_events WHERE organisation_id=$1 AND workspace_id=$2 ORDER BY occurred_at DESC LIMIT $3`, [tenant.scope.organisationId, tenant.scope.workspaceId, limit])).rows);
-    response.json({ data: rows });
+    const limit = pageSizeSchema.parse(request.query.limit);
+    const cursor = parseCursor(request.query.cursor ? String(request.query.cursor) : undefined);
+    const rows = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(`SELECT id::text, actor_user_id::text AS "actorUserId", action, module, entity, record_id::text AS "recordId", summary, request_id AS "requestId", occurred_at AS "occurredAt" FROM audit_events WHERE organisation_id=$1 AND workspace_id=$2 AND ($3::timestamptz IS NULL OR (occurred_at,id) < ($3::timestamptz,$4::uuid)) ORDER BY occurred_at DESC,id DESC LIMIT $5`, [tenant.scope.organisationId, tenant.scope.workspaceId, cursor?.updatedAt ?? null, cursor?.id ?? null, limit + 1])).rows);
+    const pageRows = rows.slice(0, limit);
+    response.json({ data: pageRows, nextCursor: rows.length > limit ? makeCursor(pageRows.at(-1)!.occurredAt, pageRows.at(-1)!.id) : null, limit });
   } catch (error) { next(error); }
 });
 

@@ -5,6 +5,7 @@ export type ApiUser = { id: string; email: string; name: string };
 export type SessionInfo = { user: ApiUser; memberships: Membership[] };
 export type ApiScope = { organisationId: string; workspaceId: string; branchId?: string };
 export type ApiRecord = { id: string; module: ModuleKey; entity: string; recordKey?: string | null; data: Record<string, unknown>; version: number; createdAt: string; updatedAt: string; branchId?: string | null };
+export type CursorPage<T> = { data: T[]; nextCursor: string | null; limit: number };
 const baseUrl = import.meta.env.VITE_API_BASE_URL ?? "";
 
 async function request<T>(path: string, options: RequestInit = {}, scope?: ApiScope): Promise<T> {
@@ -23,10 +24,10 @@ export const apiClient = {
   login: (email: string, password: string) => request<SessionInfo & { expiresAt: string }>("/api/v1/auth/login", { method: "POST", body: JSON.stringify({ email, password }) }),
   me: () => request<SessionInfo>("/api/v1/auth/me"),
   logout: () => request<{ success: true }>("/api/v1/auth/logout", { method: "POST" }),
-  list: async (module: string, scope: ApiScope) => (await request<{ data: ApiRecord[] }>(`/api/v1/records?module=${encodeURIComponent(module)}&limit=100`, {}, scope)).data,
+  list: async (module: string, scope: ApiScope, cursor?: string) => (await request<CursorPage<ApiRecord>>(`/api/v1/records?module=${encodeURIComponent(module)}&limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, {}, scope)).data,
   create: (module: ModuleKey, entity: string, data: Record<string, unknown>, scope: ApiScope, recordKey?: string) => request<{ data: ApiRecord }>("/api/v1/records", { method: "POST", body: JSON.stringify({ module, entity, data, ...(recordKey ? { recordKey } : {}) }) }, scope),
   patch: (id: string, data: Record<string, unknown>, expectedVersion: number, scope: ApiScope) => request<{ data: ApiRecord }>(`/api/v1/records/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ data, expectedVersion }) }, scope),
-  search: (q: string, scope: ApiScope) => request<{ data: ApiRecord[] }>(`/api/v1/search?q=${encodeURIComponent(q)}`, {}, scope),
+  search: (q: string, scope: ApiScope, cursor?: string) => request<CursorPage<ApiRecord>>(`/api/v1/search?q=${encodeURIComponent(q)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, {}, scope),
   convertLead: (id: string, scope: ApiScope) => request<{ data: { customerId: string; reused: boolean } }>(`/api/v1/crm/leads/${encodeURIComponent(id)}/convert`, { method: "POST", body: JSON.stringify({ confirm: true }) }, scope),
   handoffDeal: (id: string, scope: ApiScope) => request<{ data: { customerId: string; invoice: ApiRecord; reused: boolean } }>(`/api/v1/crm/deals/${encodeURIComponent(id)}/handoff`, { method: "POST", body: JSON.stringify({ confirm: true, createDraftInvoice: true }) }, scope),
   receivePurchaseOrder: (id: string, data: { quantity: number; reference: string }, scope: ApiScope) => request<{ data: ApiRecord }>(`/api/v1/inventory/purchase-orders/${encodeURIComponent(id)}/receive`, { method: "POST", body: JSON.stringify(data) }, scope),
