@@ -25,6 +25,12 @@ USER node
 EXPOSE 8080
 CMD ["node", "apps/api/dist/server.js"]
 
+FROM api-runtime AS worker-runtime
+COPY --from=workspace-build /app/apps/worker/package.json ./apps/worker/package.json
+COPY --from=workspace-build /app/apps/worker/dist ./apps/worker/dist
+USER node
+CMD ["node", "apps/worker/dist/index.js"]
+
 FROM nginx:1.27-alpine AS web-runtime
 COPY apps/web/nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=workspace-build /app/apps/web/dist /usr/share/nginx/html

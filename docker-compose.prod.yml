@@ -1,42 +1,77 @@
 services:
   db:
     restart: always
-    deploy:
-      resources:
-        limits:
-          cpus: "2.0"
-          memory: 2G
-    networks:
-      - soho-internal
-
+    deploy: { resources: { limits: { cpus: "2.0", memory: 2G } } }
+    networks: [soho-data]
   api:
     restart: always
     environment:
       NODE_ENV: production
       TRUST_PROXY: ${TRUST_PROXY:-true}
-    deploy:
-      resources:
-        limits:
-          cpus: "1.5"
-          memory: 1G
-    networks:
-      - soho-internal
-
+      SOHO_PROFILE: self_hosted_single_vps
+      SOHO_AUTH_PROVIDER: local
+      SOHO_COMMUNICATION_MODE: native_internal
+      SOHO_MAIL_MODE: internal_only
+      SOHO_STORAGE_PROVIDER: filesystem
+      SOHO_STORAGE_ROOT: /var/lib/soho/files
+      SOHO_SCANNER_PROVIDER: clamav
+      SOHO_SCANNER_HOST: clamav
+      SOHO_BACKUP_ROOT: /var/backups/soho
+      SOHO_TLS_PROVIDER: caddy
+      SOHO_MONITORING_MODE: built_in
+      SOHO_EXTERNAL_TELEMETRY: "false"
+    volumes: [soho-files:/var/lib/soho/files, soho-backups:/var/backups/soho]
+    depends_on:
+      clamav: { condition: service_healthy }
+    deploy: { resources: { limits: { cpus: "1.5", memory: 1G } } }
+    networks: [soho-internal, soho-data]
+  worker:
+    build: { context: ., dockerfile: Dockerfile, target: worker-runtime }
+    restart: always
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
+    volumes: [soho-files:/var/lib/soho/files, soho-backups:/var/backups/soho]
+    depends_on:
+      db: { condition: service_healthy }
+      clamav: { condition: service_healthy }
+    networks: [soho-internal, soho-data]
+  clamav:
+    image: clamav/clamav:1.4.3
+    restart: always
+    volumes: [soho-clamav:/var/lib/clamav]
+    healthcheck:
+      test: ["CMD-SHELL", "clamdscan --ping 1 >/dev/null 2>&1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+    networks: [soho-internal]
+  caddy:
+    image: caddy:2.9.1-alpine
+    restart: always
+    environment: [SOHO_PUBLIC_HOSTNAME]
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./infra/caddy/Caddyfile.template:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      web: { condition: service_healthy }
+      api: { condition: service_healthy }
+    networks: [soho-ingress, soho-internal]
   web:
     restart: always
-    deploy:
-      resources:
-        limits:
-          cpus: "1.0"
-          memory: 256M
-    networks:
-      - soho-internal
-
+    deploy: { resources: { limits: { cpus: "1.0", memory: 256M } } }
+    networks: [soho-internal]
 networks:
-  soho-internal:
-    name: soho-one-internal-prod
-    driver: bridge
-
+  soho-ingress: { name: soho-one-ingress-prod, driver: bridge }
+  soho-internal: { name: soho-one-internal-prod, internal: true, driver: bridge }
+  soho-data: { name: soho-one-data-prod, internal: true, driver: bridge }
 volumes:
-  soho-postgres:
-    name: soho-one-postgres-prod
+  soho-postgres: { name: soho-one-postgres-prod }
+  soho-files: { name: soho-one-files-prod }
+  soho-backups: { name: soho-one-backups-prod }
+  soho-clamav: { name: soho-one-clamav-prod }
+  caddy-data: { name: soho-one-caddy-data-prod }
+  caddy-config: { name: soho-one-caddy-config-prod }

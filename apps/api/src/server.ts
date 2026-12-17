@@ -13,6 +13,7 @@ import { ensureTransferAvailable, validateCreateRecord, validateStockTransfer } 
 import { createFixedWindowLimiter } from "./rate-limit.js";
 import { validateUpdateRecord } from "./update-rules.js";
 import { makeCursor, pageSizeSchema, parseCursor } from "./pagination.js";
+import { probeCapabilities, systemHealth } from "./health.js";
 
 const app = express();
 const port = Number(process.env.PORT ?? 8080);
@@ -36,6 +37,10 @@ const healthHandler = (_request: Request, response: Response) => response.json({
 const readinessHandler = async (_request: Request, response: Response) => { try { const db = await healthQuery(); response.json({ status: "ready", database: "ok", time: db.now }); } catch { response.status(503).json({ status: "not_ready", database: "unavailable" }); } };
 app.get(["/health", "/api/health", "/api/v1/health"], healthHandler);
 app.get(["/ready", "/api/ready", "/api/v1/ready"], readinessHandler);
+app.get(["/health/live", "/api/v1/health/live"], healthHandler);
+app.get(["/health/ready", "/api/v1/health/ready"], readinessHandler);
+app.get(["/health/capabilities", "/api/v1/health/capabilities"], async (_request, response, next) => { try { response.json({ status: "ok", capabilities: await probeCapabilities() }); } catch (error) { next(error); } });
+app.get("/api/v1/admin/system/health", authenticate, requireTenant, async (request, response, next) => { try { assertPermission(ROLE_PERMISSIONS[request.tenant!.membership.role], "settings:read"); response.json({ data: await systemHealth() }); } catch (error) { next(error); } });
 
 const loginLimiter = createFixedWindowLimiter(Number(process.env.LOGIN_MAX_ATTEMPTS ?? 8), Number(process.env.LOGIN_WINDOW_MS ?? 900_000));
 app.post("/api/v1/auth/login", loginLimiter, async (request, response, next) => { try { const result = await login(request.body); setSessionCookie(response, result.token, result.expiresAt); const memberships = await pool.query(`SELECT organisation_id AS "organisationId", organisation_name AS "organisationName", workspace_id AS "workspaceId", workspace_name AS "workspaceName", role, branch_ids AS "branchIds" FROM soho_list_memberships($1)`, [result.user.id]); response.json({ user: result.user, memberships: memberships.rows, expiresAt: result.expiresAt.toISOString() }); } catch (error) { next(error); } });
