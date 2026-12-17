@@ -1,6 +1,6 @@
 export type RoleKey = "super_admin" | "admin" | "manager" | "accountant" | "sales" | "employee" | "support_agent" | "viewer";
 export type ModuleKey = "home" | "books" | "crm" | "people" | "inventory" | "desk" | "projects" | "cliq" | "mail" | "reports" | "calendar" | "files" | "settings";
-export type PermissionKey = `${ModuleKey}:${"read" | "create" | "update" | "delete" | "approve" | "export"}` | "people:payroll-read" | "people:payroll-create" | "crm:handoff" | "crm:convert" | "settings:manage-members" | "settings:manage-domains" | "settings:manage-organisation" | "settings:manage-permissions";
+export type PermissionKey = `${ModuleKey}:${"read" | "create" | "update" | "delete" | "approve" | "export"}` | "people:payroll-read" | "people:payroll-create" | "people:team-read" | "people:personal-id-read" | "books:bank-read" | "books:team-read" | "crm:team-read" | "crm:secret-read" | "crm:handoff" | "crm:convert" | "settings:manage-members" | "settings:manage-domains" | "settings:manage-organisation" | "settings:manage-permissions";
 export type AuthMembership = { userId: string; organisationId: string; workspaceId: string; branchIds: string[]; role: RoleKey; active: boolean; permissions: readonly string[] };
 export type RequestedScope = { organisationId: string; workspaceId: string; branchId?: string | undefined };
 
@@ -10,10 +10,10 @@ const read = (...modules: ModuleKey[]): string[] => modules.map(module => `${mod
 export const ROLE_PERMISSIONS: Record<RoleKey, readonly string[]> = {
   super_admin: ["*"],
   admin: ["*"],
-  manager: [...read(...allModules), "people:approve", "people:update", "people:payroll-read", "people:payroll-create", "desk:update", "projects:update", "crm:update", "crm:handoff", "crm:convert", "inventory:update", "inventory:create"],
-  accountant: [...read("home", "books", "inventory", "reports", "files"), "books:create", "books:update", "books:approve", "books:export", "inventory:read"],
+  manager: [...read(...allModules), "people:approve", "people:update", "people:export", "people:payroll-read", "people:payroll-create", "people:team-read", "books:team-read", "crm:team-read", "crm:export", "desk:update", "projects:update", "crm:update", "crm:handoff", "crm:convert", "inventory:update", "inventory:create"],
+  accountant: [...read("home", "books", "inventory", "reports", "files"), "books:create", "books:update", "books:approve", "books:export", "books:bank-read", "inventory:read"],
   sales: [...read("home", "crm", "books", "projects", "cliq", "mail", "calendar", "files"), "crm:create", "crm:update", "crm:handoff", "crm:convert", "books:read"],
-  employee: [...read("home", "people", "projects", "cliq", "mail", "calendar", "files"), "people:create", "projects:update"],
+  employee: [...read("home", "people", "projects", "cliq", "mail", "calendar", "files"), "people:create", "people:export", "projects:update"],
   support_agent: [...read("home", "crm", "desk", "cliq", "mail", "calendar", "files"), "desk:create", "desk:update"],
   viewer: read(...allModules),
 };

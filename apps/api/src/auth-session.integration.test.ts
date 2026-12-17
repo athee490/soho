@@ -85,10 +85,10 @@ async function restoreSystemPolicySeeds(): Promise<void> {
     WHERE role_row.is_system AND role_row.role_key IN ('super_admin','admin') ON CONFLICT DO NOTHING;
 
     WITH assignments(role_key,permission_list) AS (VALUES
-      ('manager','home:read,books:read,crm:read,people:read,inventory:read,desk:read,projects:read,cliq:read,mail:read,reports:read,calendar:read,files:read,settings:read,people:approve,people:update,people:payroll-read,people:payroll-create,desk:update,projects:update,crm:update,crm:handoff,crm:convert,inventory:update,inventory:create'),
-      ('accountant','home:read,books:read,inventory:read,reports:read,files:read,books:create,books:update,books:approve,books:export'),
+      ('manager','home:read,books:read,crm:read,people:read,inventory:read,desk:read,projects:read,cliq:read,mail:read,reports:read,calendar:read,files:read,settings:read,people:approve,people:update,people:export,people:payroll-read,people:payroll-create,people:team-read,books:team-read,crm:team-read,crm:export,desk:update,projects:update,crm:update,crm:handoff,crm:convert,inventory:update,inventory:create'),
+      ('accountant','home:read,books:read,inventory:read,reports:read,files:read,books:create,books:update,books:approve,books:export,books:bank-read'),
       ('sales','home:read,crm:read,books:read,projects:read,cliq:read,mail:read,calendar:read,files:read,crm:create,crm:update,crm:handoff,crm:convert'),
-      ('employee','home:read,people:read,projects:read,cliq:read,mail:read,calendar:read,files:read,people:create,projects:update'),
+      ('employee','home:read,people:read,projects:read,cliq:read,mail:read,calendar:read,files:read,people:create,people:export,projects:update'),
       ('support_agent','home:read,crm:read,desk:read,cliq:read,mail:read,calendar:read,files:read,desk:create,desk:update'),
       ('viewer','home:read,books:read,crm:read,people:read,inventory:read,desk:read,projects:read,cliq:read,mail:read,reports:read,calendar:read,files:read,settings:read')
     )
@@ -684,7 +684,7 @@ describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery",
     const tenant = ownerSession.data.memberships[0];
     const modules = ["home", "books", "crm", "people", "inventory", "desk", "projects", "cliq", "mail", "reports", "calendar", "files", "settings"];
     const actions = ["read", "create", "update", "delete", "approve", "export"];
-    const specialPermissions = ["people:payroll-read", "people:payroll-create", "crm:handoff", "crm:convert", "settings:manage-members", "settings:manage-domains", "settings:manage-organisation", "settings:manage-permissions"];
+    const specialPermissions = ["people:payroll-read", "people:payroll-create", "people:team-read", "people:personal-id-read", "books:bank-read", "books:team-read", "crm:team-read", "crm:secret-read", "crm:handoff", "crm:convert", "settings:manage-members", "settings:manage-domains", "settings:manage-organisation", "settings:manage-permissions"];
     const catalogue = [...modules.flatMap(resource => actions.map(action => `${resource}:${action}`)), ...specialPermissions].sort();
     const roleUsers = new Map<RoleKey, string>([["super_admin", ownerId]]);
     for (const role of Object.keys(ROLE_PERMISSIONS) as RoleKey[]) {
@@ -724,6 +724,127 @@ describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery",
     const file = await httpJson("/api/v1/files/00000000-0000-4000-8000-000000000000/1", undefined, employeeSession.cookies, true, headers);
     expect(file.status).toBe(403);
     expect(file.data.error.code).toBe("FORBIDDEN_PERMISSION");
+  }, 90000);
+
+  it("enforces ID-011 self/team record scope, field masks, and search-safe sensitive values", async () => {
+    const wildcardSearchable = await pool!.query<{ data: unknown }>("SELECT public.soho_searchable_json($1::jsonb,ARRAY['*']::text[]) AS data", [JSON.stringify({ salary: "WildcardSensitiveNeedle" })]);
+    expect(JSON.stringify(wildcardSearchable.rows[0]!.data)).toContain("WildcardSensitiveNeedle");
+    const restrictedSearchable = await pool!.query<{ data: unknown }>("SELECT public.soho_searchable_json($1::jsonb,ARRAY[]::text[]) AS data", [JSON.stringify({ salary: "WildcardSensitiveNeedle" })]);
+    expect(JSON.stringify(restrictedSearchable.rows[0]!.data)).not.toContain("WildcardSensitiveNeedle");
+    const { session: ownerSession } = await loginWithRequiredMfa();
+    const tenant = ownerSession.data.memberships[0];
+    const ownerId = ownerSession.data.user.id as string;
+    const managerId = await insertTestMember("record-scope-manager@example.test", tenant.organisationId, tenant.workspaceId, "manager", []);
+    const employeeId = await insertTestMember("record-scope-employee@example.test", tenant.organisationId, tenant.workspaceId, "employee", []);
+    const accountantId = await insertTestMember("record-scope-accountant@example.test", tenant.organisationId, tenant.workspaceId, "accountant", []);
+    const insertRecord = async (module: string, entity: string, key: string, data: Record<string, unknown>, creatorId: string) => {
+      const inserted = await pool!.query<{ id: string }>("INSERT INTO business_records(organisation_id,workspace_id,module,entity,record_key,data,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$7) RETURNING id::text", [tenant.organisationId, tenant.workspaceId, module, entity, key, JSON.stringify(data), creatorId]);
+      return inserted.rows[0]!.id;
+    };
+    const ownEmployeeId = await insertRecord("people", "employee", "id011-own", { userId: employeeId, email: "record-scope-employee@example.test", name: "Own Employee Unique Marker", managerUserId: managerId, salary: "SalaryNeedle-employee", bankAccountNumber: "BankNeedle-employee", panNumber: "PersonalNeedle-employee", customerSecret: "SecretNeedle-employee" }, managerId);
+    const teamEmployeeId = await insertRecord("people", "employee", "id011-team", { email: "team-member@example.test", name: "Team Employee Unique Marker", managerUserId: managerId, salary: "SalaryNeedle-team", bankAccountNumber: "BankNeedle-team" }, ownerId);
+    await insertRecord("people", "employee", "id011-outsider", { email: "outsider@example.test", name: "Outsider Employee Unique Marker", managerUserId: ownerId, salary: "SalaryNeedle-outsider" }, ownerId);
+    await insertRecord("people", "employee", "id011-manager", { userId: managerId, email: "record-scope-manager@example.test", name: "Manager Own Profile" }, ownerId);
+    await insertRecord("people", "attendance", "id011-attendance-own", { employeeId: ownEmployeeId, date: "2026-12-16", status: "Present", notes: "Own attendance" }, managerId);
+    const ownReviewId = await insertRecord("people", "performanceReview", "id011-own-review", { employeeId: ownEmployeeId, reviewNotes: "Own review scope" }, managerId);
+    const teamReviewId = await insertRecord("people", "performanceReview", "id011-team-review", { employeeId: teamEmployeeId, reviewNotes: "Team review scope" }, ownerId);
+    await insertRecord("people", "performanceReview", "id011-unlinked-review", { reviewNotes: "Unlinked HR scope" }, ownerId);
+    const teamPayrollId = await insertRecord("people", "payrollLite", "id011-payroll-team", { employeeId: teamEmployeeId, period: "2026-12", grossBand: "PayrollSecretNeedle-team", status: "Draft" }, ownerId);
+    await insertRecord("crm", "lead", "id011-crm-team", { name: "Team Lead Unique Marker", managerUserId: managerId, ownerId: ownerId, customerSecret: "CrmSecretNeedle" }, ownerId);
+    await insertRecord("crm", "lead", "id011-crm-outsider", { name: "Outsider Lead Unique Marker", ownerId, customerSecret: "UnscopedSecretNeedle" }, ownerId);
+    const financeId = await insertRecord("books", "party", "id011-bank-party", { type: "Vendor", name: "Bank Scope Vendor", bankAccountNumber: "AccountNumberNeedle" }, ownerId);
+    const teamFinanceId = await insertRecord("books", "party", "id011-books-team", { type: "Vendor", name: "Team Finance Marker", managerUserId: managerId, bankDetails: "ManagerBankNeedle" }, ownerId);
+    await insertRecord("books", "party", "id011-books-outsider", { type: "Vendor", name: "Outsider Finance Marker" }, ownerId);
+    const accountantFinanceId = await insertRecord("books", "party", "id011-accountant-bank-party", { type: "Vendor", name: "Accountant Owned Vendor", ownerId: accountantId, bankAccountNumber: "AccountantBankNeedle" }, accountantId);
+
+    const { session: employeeSession } = await loginWithRequiredMfa("record-scope-employee@example.test", "Member-Test-Password-42!");
+    const employeeHeaders = tenantHeaders(employeeSession);
+    const employeeRecords = await httpJson("/api/v1/records?module=people&entity=employee", undefined, employeeSession.cookies, true, employeeHeaders);
+    expect(employeeRecords.status, JSON.stringify(employeeRecords.data)).toBe(200);
+    expect(employeeRecords.data.data.map((record: { id: string }) => record.id)).toEqual([ownEmployeeId]);
+    expect(employeeRecords.data.data[0].data).toMatchObject({
+      name: "Own Employee Unique Marker",
+      salary: "[REDACTED]",
+      bankAccountNumber: "[REDACTED]",
+      panNumber: "[REDACTED]",
+      customerSecret: "[REDACTED]",
+    });
+    const employeePrivateSearch = await httpJson("/api/v1/search?q=SalaryNeedle-employee", undefined, employeeSession.cookies, true, employeeHeaders);
+    expect(employeePrivateSearch.status).toBe(200);
+    expect(employeePrivateSearch.data.data).toHaveLength(0);
+    const employeeTeamSearch = await httpJson("/api/v1/search?q=Team%20Employee%20Unique%20Marker", undefined, employeeSession.cookies, true, employeeHeaders);
+    expect(employeeTeamSearch.status).toBe(200);
+    expect(employeeTeamSearch.data.data).toHaveLength(0);
+    const employeeReviews = await httpJson("/api/v1/records?module=people&entity=performanceReview", undefined, employeeSession.cookies, true, employeeHeaders);
+    expect(employeeReviews.status).toBe(200);
+    expect(employeeReviews.data.data.map((record: { id: string }) => record.id)).toEqual([ownReviewId]);
+    expect((await httpJson("/api/v1/records?module=people&entity=payrollLite", undefined, employeeSession.cookies, true, employeeHeaders)).status).toBe(403);
+    const employeeExport = await httpJson("/api/v1/records/export?module=people&entity=employee", undefined, employeeSession.cookies, true, employeeHeaders);
+    expect(employeeExport.status).toBe(200);
+    expect(employeeExport.headers["content-type"]).toContain("text/csv");
+    expect(employeeExport.data.raw).toContain(ownEmployeeId);
+    expect(employeeExport.data.raw).not.toContain(teamEmployeeId);
+    expect(employeeExport.data.raw).not.toContain("SalaryNeedle-employee");
+    expect(employeeExport.data.raw).toContain("[REDACTED]");
+
+    const { session: managerSession } = await loginWithRequiredMfa("record-scope-manager@example.test", "Member-Test-Password-42!");
+    const managerHeaders = tenantHeaders(managerSession);
+    const managerEmployees = await httpJson("/api/v1/records?module=people&entity=employee", undefined, managerSession.cookies, true, managerHeaders);
+    expect(managerEmployees.status, JSON.stringify(managerEmployees.data)).toBe(200);
+    expect(managerEmployees.data.data.map((record: { id: string }) => record.id).sort()).toEqual([ownEmployeeId, teamEmployeeId, (await pool!.query<{ id: string }>("SELECT id::text AS id FROM business_records WHERE organisation_id=$1 AND workspace_id=$2 AND module='people' AND entity='employee' AND record_key='id011-manager'", [tenant.organisationId, tenant.workspaceId])).rows[0]!.id].sort());
+    const managerTeamPayroll = await httpJson("/api/v1/records?module=people&entity=payrollLite", undefined, managerSession.cookies, true, managerHeaders);
+    expect(managerTeamPayroll.status).toBe(200);
+    expect(managerTeamPayroll.data.data.map((record: { id: string }) => record.id)).toEqual([teamPayrollId]);
+    expect(managerTeamPayroll.data.data[0].data.grossBand).toBe("PayrollSecretNeedle-team");
+    const managerReviews = await httpJson("/api/v1/records?module=people&entity=performanceReview", undefined, managerSession.cookies, true, managerHeaders);
+    expect(managerReviews.status).toBe(200);
+    expect(managerReviews.data.data.map((record: { id: string }) => record.id).sort()).toEqual([ownReviewId, teamReviewId].sort());
+    expect(managerEmployees.data.data.find((record: { id: string }) => record.id === ownEmployeeId).data).toMatchObject({
+      salary: "SalaryNeedle-employee",
+      bankAccountNumber: "[REDACTED]",
+      panNumber: "[REDACTED]",
+      customerSecret: "[REDACTED]",
+    });
+    const managerCrm = await httpJson("/api/v1/records?module=crm&entity=lead", undefined, managerSession.cookies, true, managerHeaders);
+    expect(managerCrm.status).toBe(200);
+    expect(managerCrm.data.data.map((record: { recordKey: string }) => record.recordKey)).toEqual(["id011-crm-team"]);
+    expect(managerCrm.data.data[0].data.customerSecret).toBe("[REDACTED]");
+    const outsiderLeadId = (await pool!.query<{ id: string }>("SELECT id::text AS id FROM business_records WHERE organisation_id=$1 AND workspace_id=$2 AND record_key='id011-crm-outsider'", [tenant.organisationId, tenant.workspaceId])).rows[0]!.id;
+    const outsiderConversion = await httpJson(`/api/v1/crm/leads/${outsiderLeadId}/convert`, { confirm: true }, managerSession.cookies, true, managerHeaders);
+    expect(outsiderConversion.status).toBe(404);
+    const managerBooks = await httpJson("/api/v1/records?module=books&entity=party", undefined, managerSession.cookies, true, managerHeaders);
+    expect(managerBooks.status).toBe(200);
+    expect(managerBooks.data.data.map((record: { id: string }) => record.id)).toEqual([teamFinanceId]);
+    expect(managerBooks.data.data[0].data.bankDetails).toBe("[REDACTED]");
+    const managerTeamSearch = await httpJson("/api/v1/search?q=Team%20Employee%20Unique%20Marker", undefined, managerSession.cookies, true, managerHeaders);
+    expect(managerTeamSearch.status).toBe(200);
+    expect(managerTeamSearch.data.data.map((record: { id: string }) => record.id)).toContain(teamEmployeeId);
+    const managerExport = await httpJson("/api/v1/records/export?module=people&entity=employee", undefined, managerSession.cookies, true, managerHeaders);
+    expect(managerExport.status).toBe(200);
+    expect(managerExport.data.raw).toContain(ownEmployeeId);
+    expect(managerExport.data.raw).toContain(teamEmployeeId);
+    expect(managerExport.data.raw).not.toContain("id011-outsider");
+    const managerCrmExport = await httpJson("/api/v1/records/export?module=crm&entity=lead", undefined, managerSession.cookies, true, managerHeaders);
+    expect(managerCrmExport.status).toBe(200);
+    expect(managerCrmExport.data.raw).toContain("id011-crm-team");
+    expect(managerCrmExport.data.raw).not.toContain("id011-crm-outsider");
+
+    const { session: accountantSession } = await loginWithRequiredMfa("record-scope-accountant@example.test", "Member-Test-Password-42!");
+    const accountantHeaders = tenantHeaders(accountantSession);
+    const accountantPayroll = await httpJson("/api/v1/records?module=people&entity=payrollLite", undefined, accountantSession.cookies, true, accountantHeaders);
+    expect(accountantPayroll.status).toBe(403);
+    const accountantPrivateSearch = await httpJson("/api/v1/search?q=PayrollSecretNeedle-team", undefined, accountantSession.cookies, true, accountantHeaders);
+    expect(accountantPrivateSearch.status).toBe(200);
+    expect(accountantPrivateSearch.data.data).toHaveLength(0);
+    const accountantBankRecord = await httpJson("/api/v1/records?module=books&entity=party", undefined, accountantSession.cookies, true, accountantHeaders);
+    expect(accountantBankRecord.status).toBe(200);
+    expect(accountantBankRecord.data.data.map((record: { id: string }) => record.id)).toEqual([accountantFinanceId]);
+    expect(accountantBankRecord.data.data.map((record: { id: string }) => record.id)).not.toContain(financeId);
+    expect(accountantBankRecord.data.data[0].data.bankAccountNumber).toBe("AccountantBankNeedle");
+    const accountantExport = await httpJson("/api/v1/records/export?module=books&entity=party", undefined, accountantSession.cookies, true, accountantHeaders);
+    expect(accountantExport.status).toBe(200);
+    expect(accountantExport.data.raw).toContain("AccountantBankNeedle");
+    expect(accountantExport.data.raw).not.toContain("AccountNumberNeedle");
   }, 90000);
 
   it("transfers ownership only for the current owner, revokes both sessions, and records the transfer", async () => {

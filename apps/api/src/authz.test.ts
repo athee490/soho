@@ -52,7 +52,14 @@ describe("organisation and database-backed policy enforcement", () => {
     expect(hasPermission(ROLE_PERMISSIONS.viewer, "books:create")).toBe(false);
     expect(hasPermission(ROLE_PERMISSIONS.sales, "people:read")).toBe(false);
     expect(hasPermission(ROLE_PERMISSIONS.manager, "people:payroll-read")).toBe(true);
+    expect(hasPermission(ROLE_PERMISSIONS.manager, "people:team-read")).toBe(true);
+    expect(hasPermission(ROLE_PERMISSIONS.manager, "crm:team-read")).toBe(true);
+    expect(hasPermission(ROLE_PERMISSIONS.manager, "books:team-read")).toBe(true);
+    expect(hasPermission(ROLE_PERMISSIONS.employee, "people:export")).toBe(true);
     expect(hasPermission(ROLE_PERMISSIONS.employee, "people:payroll-read")).toBe(false);
+    expect(hasPermission(ROLE_PERMISSIONS.accountant, "books:bank-read")).toBe(true);
+    expect(hasPermission(ROLE_PERMISSIONS.accountant, "people:payroll-read")).toBe(false);
+    expect(hasPermission(ROLE_PERMISSIONS.manager, "people:personal-id-read")).toBe(false);
     expect(hasPermission(ROLE_PERMISSIONS.admin, "settings:manage-permissions")).toBe(true);
   });
 

@@ -11,6 +11,8 @@ This roadmap sequences the 61-page Product & Engineering Master Specification (v
 - Close one task at a time only after code, migration, authorization, tests, docs and required evidence are present. Cross-task dependencies may be prepared, but do not mark dependent work closed early.
 - Baseline preview uses explicitly synthetic demo data. It is not the production deployment.
 
+**Current progress:** **Stage 2/8, 11/32 Stage 2 tasks, 11/170 tasks overall.** `ID-001` through `ID-011` are complete. `ID-012`, branch/workspace permission administration, is next.
+
 ## Delivery stages
 
 ### Stage 1 — Baseline, architecture and tracking
@@ -103,7 +105,7 @@ ASVS mapping, external penetration test/retest, privacy lifecycle, load/soak and
 | 2 | `ID-008` | P0 | Atomic invitation claim and registration | **Complete** — atomic locked claim, strict tenant/email/role/scope checks, one-use consumption, existing-account linking, rate limiting, and no-store responses verified; see evidence below |
 | 2 | `ID-009` | P1 | Invitation QR lifecycle UI | **Complete** — preview shows local QR, copyable link and exact policy; lifecycle list shows status/uses/expiry/scope with pending-only resend/revoke; see evidence below |
 | 2 | `ID-010` | P0 | Database-backed RBAC and policy engine | **Complete** — migration-backed role/action policy, effective user grants, default-deny evaluator and API/search/file coverage verified; absent export/WebSocket/user-authorized worker surfaces explicitly documented |
-| 2 | `ID-011` | P0 | Record-level, field-level and data masking | Implementation/evidence not yet verified against acceptance criteria |
+| 2 | `ID-011` | P0 | Record-level, field-level and data masking | **Complete** — self/team row scope, recursive field masks, search-safe sensitive values, scoped CSV export, and PostgreSQL acceptance verified; see [`2026-12-record-scope-batch-03.md`](implementation/2026-12-record-scope-batch-03.md) |
 | 2 | `ID-012` | P0 | Branch/workspace permission administration | Implementation/evidence not yet verified against acceptance criteria |
 | 2 | `ID-013` | P1 | Session/device security center | Implementation/evidence not yet verified against acceptance criteria |
 | 2 | `ID-014` | P0 | Audit security events | Implementation/evidence not yet verified against acceptance criteria |
@@ -262,7 +264,7 @@ ASVS mapping, external penetration test/retest, privacy lifecycle, load/soak and
 
 ## Current first item
 
-`ID-011` is next: record-level, field-level and data masking. `ID-010` has passed its available-surface acceptance gate; export, WebSocket and user-authorized worker paths do not yet exist and are explicitly recorded as future integration checks.
+`ID-012` is next: branch/workspace permission administration. `ID-011` passed its row-scope, field-mask, search, export, and PostgreSQL acceptance checks. Its evidence record documents that server-side aggregate endpoints do not yet exist and that the visible preview/export controls remain synthetic demo state.
 
 
 ## Progress update — 2026-12-17
@@ -314,6 +316,6 @@ ASVS mapping, external penetration test/retest, privacy lifecycle, load/soak and
 **Verification:** monorepo typechecks and `VITE_AUTH_MODE=server pnpm build` pass. All **71 tests across 15 files** pass: 61 API, 7 contracts and 3 web, including UI assertions for exact invitation policy, timezone-bearing expiry, local QR, copyable link, private-sharing warning, uses/status and pending-only lifecycle actions. PostgreSQL migrations 001–022 remain applied to the isolated acceptance database. Preview HTTP 200 remains the synthetic Vite demo; no VPS or production deployment is claimed. **Next item:** `ID-010`, database-backed RBAC and policy engine.
 
 
-**Stage 2/8 progress:** `ID-010` is complete: **10/32 Stage 2 tasks and 10/170 tasks overall**. Migration 023 adds database role/permission tables, role assignments, user allow/deny grants and the effective-permission resolver; tenant auth loads those permissions for the selected tenant/workspace/branch. Runtime API authorization is routed through the shared policy evaluator. Role/action/resource unit coverage checks all **624** combinations for eight roles and thirteen resources across six actions. PostgreSQL/API acceptance verifies seeded-role parity, allow/deny precedence, branch-scoped grants, module discovery, search filtering and file-route denial.
+**Stage 2/8 checkpoint after ID-010:** `ID-010` was complete at **10/32 Stage 2 tasks and 10/170 tasks overall**. Migration 023 adds database role/permission tables, role assignments, user allow/deny grants and the effective-permission resolver; tenant auth loads those permissions for the selected tenant/workspace/branch. Runtime API authorization is routed through the shared policy evaluator. Role/action/resource unit coverage checks all **624** combinations for eight roles and thirteen resources across six actions. PostgreSQL/API acceptance verifies seeded-role parity, allow/deny precedence, branch-scoped grants, module discovery, search filtering and file-route denial.
 
-**Verification:** `pnpm -r test` passes **74 tests across 15 files** (64 API, 7 contracts, 3 web); `pnpm -r typecheck` and `VITE_AUTH_MODE=server pnpm build` pass. Migrations 001–023 are applied on the isolated PostgreSQL acceptance database. Repository inventory found no export endpoint, WebSocket gateway, or user-authorized worker path; none is claimed tested, and later tasks must use the shared policy service when adding these surfaces. The visible preview remains synthetic; no VPS or production deployment is claimed. **Next item:** `ID-011`, record-level, field-level and data masking.
+**Verification at that checkpoint:** `pnpm -r test` passed **74 tests across 15 files** (64 API, 7 contracts, 3 web); `pnpm -r typecheck` and `VITE_AUTH_MODE=server pnpm build` passed. Migrations 001–023 were applied on the isolated PostgreSQL acceptance database. Repository inventory found no export endpoint, WebSocket gateway, or user-authorized worker path; none was claimed tested, and later tasks must use the shared policy service when adding these surfaces. The visible preview remains synthetic; no VPS or production deployment is claimed. **Next item at that checkpoint:** `ID-011`, record-level, field-level and data masking.

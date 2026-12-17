@@ -6,13 +6,14 @@ import cookieParser from "cookie-parser";
 import cors from "cors";
 import helmet from "helmet";
 import { z } from "zod";
-import { allowsTenantPermission, assertTenantPermission, hasPermission, type ModuleKey } from "./authz.js";
+import { allowsTenantPermission, assertTenantPermission, type ModuleKey } from "./authz.js";
 import { ACCESS_COOKIE_NAME, REFRESH_COOKIE_NAME, authenticate, clearSessionCookies, enforceCsrf, enforceTrustedOrigin, listSessions, login, refreshSession, requireAuth, requireTenant, revokeAllSessions, revokeCurrentSession, revokeSession, setSessionCookies, verifyAccountPassword, verifyAccountPasswordWithRecovery } from "./auth.js";
 import { healthQuery, pool, withTenant } from "./db.js";
 import { calculateInvoiceTotals, canTransitionInvoice, formatMinorUnits, parseMoneyToMinor } from "@soho/contracts/business";
 import { ensureTransferAvailable, validateCreateRecord, validateStockTransfer } from "./record-rules.js";
 import { createFixedWindowLimiter, createProgressiveDelay } from "./rate-limit.js";
 import { validateUpdateRecord } from "./update-rules.js";
+import { businessRecordVisibilityParameters, businessRecordVisibilityPredicate, maskSensitiveData } from "./record-policy.js";
 import { makeCursor, pageSizeSchema, parseCursor } from "./pagination.js";
 import { probeCapabilities, systemHealth } from "./health.js";
 import { getObject, putObject } from "./storage.js";
@@ -307,10 +308,31 @@ app.get("/api/v1/records", authenticate, requireTenant, async (request, response
     const canReadPayroll = allowsTenantPermission(tenant.membership, tenant.scope, "people:payroll-read");
     const limit = pageSizeSchema.parse(request.query.limit);
     const cursor = parseCursor(request.query.cursor ? String(request.query.cursor) : undefined);
-    const query = `SELECT id::text, module, entity, record_key AS "recordKey", data, version, branch_id AS "branchId", created_at AS "createdAt", updated_at AS "updatedAt" FROM business_records WHERE organisation_id=$1 AND workspace_id=$2 AND module=$3 AND deleted_at IS NULL AND ($4::text IS NULL OR entity=$4) AND (cardinality($5::uuid[]) = 0 OR branch_id IS NULL OR branch_id = ANY($5::uuid[])) AND ($6::timestamptz IS NULL OR (updated_at,id) < ($6::timestamptz,$7::uuid)) ORDER BY updated_at DESC,id DESC LIMIT $8`;
-    const rows = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(query, [tenant.scope.organisationId, tenant.scope.workspaceId, module, entity ?? null, tenant.membership.branchIds, cursor?.updatedAt ?? null, cursor?.id ?? null, limit + 1])).rows);
+    const scopeParameters = businessRecordVisibilityParameters(tenant.membership, requireAuth(request).email);
+    const query = `SELECT id::text, module, entity, record_key AS "recordKey", data, version, branch_id AS "branchId", created_at AS "createdAt", updated_at AS "updatedAt" FROM business_records WHERE organisation_id=$1 AND workspace_id=$2 AND module=$3 AND deleted_at IS NULL AND ($4::text IS NULL OR entity=$4) AND (cardinality($5::uuid[]) = 0 OR branch_id IS NULL OR branch_id = ANY($5::uuid[])) AND ($6::timestamptz IS NULL OR (updated_at,id) < ($6::timestamptz,$7::uuid)) AND ${businessRecordVisibilityPredicate(9)} AND ($17::boolean OR entity <> 'payrollLite') ORDER BY updated_at DESC,id DESC LIMIT $8`;
+    const rows = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(query, [tenant.scope.organisationId, tenant.scope.workspaceId, module, entity ?? null, tenant.membership.branchIds, cursor?.updatedAt ?? null, cursor?.id ?? null, limit + 1, ...scopeParameters, canReadPayroll])).rows);
     const pageRows = rows.slice(0, limit);
-    response.json({ data: pageRows.filter(row => canReadPayroll || row.entity !== "payrollLite").map(row => redactRecord(row, tenant.membership.permissions)), nextCursor: rows.length > limit ? makeCursor(pageRows.at(-1)!.updatedAt, pageRows.at(-1)!.id) : null, limit });
+    response.json({ data: pageRows.map(row => ({ ...row, data: maskSensitiveData(row.data, tenant.membership.permissions) })), nextCursor: rows.length > limit ? makeCursor(pageRows.at(-1)!.updatedAt, pageRows.at(-1)!.id) : null, limit });
+  } catch (error) { next(error); }
+});
+
+app.get("/api/v1/records/export", authenticate, requireTenant, async (request, response, next) => {
+  try {
+    const tenant = request.tenant!;
+    const module = String(request.query.module ?? "");
+    if (!modules.has(module as ModuleKey)) throw Object.assign(new Error("Unsupported module."), { statusCode: 400, code: "INVALID_MODULE" });
+    assertTenantPermission(tenant.membership, tenant.scope, `${module}:read`);
+    assertTenantPermission(tenant.membership, tenant.scope, `${module}:export`);
+    const entity = request.query.entity ? String(request.query.entity) : undefined;
+    const canReadPayroll = allowsTenantPermission(tenant.membership, tenant.scope, "people:payroll-read");
+    if (module === "people" && entity === "payrollLite" && !canReadPayroll) throw Object.assign(new Error("You do not have permission to export payroll records."), { statusCode: 403, code: "FORBIDDEN_PERMISSION" });
+    const limit = z.coerce.number().int().min(1).max(10_000).catch(5_000).parse(request.query.limit);
+    const scopeParameters = businessRecordVisibilityParameters(tenant.membership, requireAuth(request).email);
+    const rows = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(`SELECT id::text,module,entity,record_key AS "recordKey",branch_id::text AS "branchId",data,updated_at AS "updatedAt" FROM business_records WHERE organisation_id=$1 AND workspace_id=$2 AND module=$3 AND deleted_at IS NULL AND ($4::text IS NULL OR entity=$4) AND (cardinality($5::uuid[])=0 OR branch_id IS NULL OR branch_id=ANY($5::uuid[])) AND ${businessRecordVisibilityPredicate(6)} AND ($14::boolean OR entity <> 'payrollLite') ORDER BY updated_at DESC,id DESC LIMIT $15`, [tenant.scope.organisationId, tenant.scope.workspaceId, module, entity ?? null, tenant.membership.branchIds, ...scopeParameters, canReadPayroll, limit + 1])).rows);
+    if (rows.length > limit) response.setHeader("X-Export-Truncated", "true");
+    const csvRows = rows.slice(0, limit).map(row => [row.id, row.module, row.entity, row.recordKey ?? "", row.branchId ?? "", row.updatedAt, maskSensitiveData(row.data, tenant.membership.permissions)]);
+    const csv = [["id", "module", "entity", "recordKey", "branchId", "updatedAt", "data"], ...csvRows].map(columns => columns.map(csvCell).join(",")).join("\r\n");
+    response.status(200).type("text/csv").setHeader("Content-Disposition", `attachment; filename="${module}-records.csv"`).send(csv);
   } catch (error) { next(error); }
 });
 
@@ -369,7 +391,7 @@ app.post("/api/v1/records", authenticate, requireTenant, async (request, respons
       let validated = validateCreateRecord(parsed.module, parsed.entity, createData);
       if (parsed.module === "people" && ["attendance", "leaveRequest", "payrollLite"].includes(parsed.entity)) {
         const peopleRecord = validated as Record<string, unknown>; const employeeId = z.string().uuid().parse(peopleRecord.employeeId);
-        const employeeResult = await client.query(`SELECT data FROM business_records WHERE id=$1 AND organisation_id=$2 AND workspace_id=$3 AND module='people' AND entity='employee' AND deleted_at IS NULL`, [employeeId, tenant.scope.organisationId, tenant.scope.workspaceId]);
+        const employeeResult = await client.query(`SELECT data FROM business_records WHERE id=$1 AND organisation_id=$2 AND workspace_id=$3 AND module='people' AND entity='employee' AND deleted_at IS NULL AND (cardinality($4::uuid[])=0 OR branch_id IS NULL OR branch_id=ANY($4::uuid[])) AND ${businessRecordVisibilityPredicate(5)}`, [employeeId, tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.branchIds, ...businessRecordVisibilityParameters(tenant.membership, requireAuth(request).email)]);
         const employeeData = employeeResult.rows[0]?.data as Record<string, unknown> | undefined;
         if (!employeeData || employeeData.status === "Inactive") throw Object.assign(new Error("Select an active employee in this workspace."), { statusCode: 400, code: "INVALID_EMPLOYEE" });
         if (parsed.entity === "attendance") {
@@ -382,8 +404,8 @@ app.post("/api/v1/records", authenticate, requireTenant, async (request, respons
       if (parsed.module === "crm" && ["contact", "activity"].includes(parsed.entity)) {
         const crmRecord = validated as Record<string, unknown>; const recordId = z.string().uuid().parse(parsed.entity === "contact" ? crmRecord.accountId : crmRecord.recordId);
         const link = parsed.entity === "contact"
-          ? await client.query(`SELECT data FROM business_records WHERE id=$1 AND organisation_id=$2 AND workspace_id=$3 AND module='books' AND entity='party' AND deleted_at IS NULL`, [recordId, tenant.scope.organisationId, tenant.scope.workspaceId])
-          : await client.query(`SELECT module,entity,data FROM business_records WHERE id=$1 AND organisation_id=$2 AND workspace_id=$3 AND deleted_at IS NULL`, [recordId, tenant.scope.organisationId, tenant.scope.workspaceId]);
+          ? await client.query(`SELECT data FROM business_records WHERE id=$1 AND organisation_id=$2 AND workspace_id=$3 AND module='books' AND entity='party' AND deleted_at IS NULL AND (cardinality($4::uuid[])=0 OR branch_id IS NULL OR branch_id=ANY($4::uuid[])) AND ${businessRecordVisibilityPredicate(5)}`, [recordId, tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.branchIds, ...businessRecordVisibilityParameters(tenant.membership, requireAuth(request).email)])
+          : await client.query(`SELECT module,entity,data FROM business_records WHERE id=$1 AND organisation_id=$2 AND workspace_id=$3 AND deleted_at IS NULL AND (cardinality($4::uuid[])=0 OR branch_id IS NULL OR branch_id=ANY($4::uuid[])) AND ${businessRecordVisibilityPredicate(5)}`, [recordId, tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.branchIds, ...businessRecordVisibilityParameters(tenant.membership, requireAuth(request).email)]);
         const linkedData = link.rows[0]?.data as Record<string, unknown> | undefined;
         const validLink = parsed.entity === "contact" ? linkedData?.type === "Customer" : (link.rows[0]?.module === "books" && linkedData?.type === "Customer") || (link.rows[0]?.module === "crm" && link.rows[0]?.entity === "deal");
         if (!validLink || !linkedData) throw Object.assign(new Error("CRM links must point to an account or deal in this workspace."), { statusCode: 400, code: "INVALID_CRM_LINK" });
@@ -436,7 +458,7 @@ app.post("/api/v1/records", authenticate, requireTenant, async (request, respons
       await writeAudit(client, tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.userId, "created", parsed.module, parsed.entity, inserted.rows[0]!.id, `Created ${parsed.entity}` , request.requestId);
       return inserted.rows[0];
     });
-    response.status(201).json({ data: result });
+    response.status(201).json({ data: { ...result, data: maskSensitiveData(result.data, tenant.membership.permissions) } });
   } catch (error) { next(error); }
 });
 
@@ -498,7 +520,7 @@ app.patch("/api/v1/records/:id", authenticate, requireTenant, async (request, re
     const id = z.string().uuid().parse(request.params.id);
     const body = z.object({ data: z.record(z.unknown()), expectedVersion: z.number().int().positive() }).parse(request.body);
     const old = await withTenant(tenant.membership, tenant.scope, async ({ client }) => {
-      const found = await client.query(`SELECT id::text, module, entity, data, version, branch_id::text AS "branchId" FROM business_records WHERE id=$1 AND organisation_id=$2 AND workspace_id=$3 AND deleted_at IS NULL FOR UPDATE`, [id, tenant.scope.organisationId, tenant.scope.workspaceId]);
+      const found = await client.query(`SELECT id::text, module, entity, data, version, branch_id::text AS "branchId" FROM business_records WHERE id=$1 AND organisation_id=$2 AND workspace_id=$3 AND deleted_at IS NULL AND (cardinality($4::uuid[])=0 OR branch_id IS NULL OR branch_id=ANY($4::uuid[])) AND ${businessRecordVisibilityPredicate(5)} FOR UPDATE`, [id, tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.branchIds, ...businessRecordVisibilityParameters(tenant.membership, requireAuth(request).email)]);
       return found.rows[0];
     });
     if (!old) throw Object.assign(new Error("Record not found."), { statusCode: 404, code: "NOT_FOUND" });
@@ -508,12 +530,12 @@ app.patch("/api/v1/records/:id", authenticate, requireTenant, async (request, re
     assertTenantPermission(tenant.membership, tenant.scope, validation.requiredPermission);
     const merged = validation.data;
     const result = await withTenant(tenant.membership, tenant.scope, async ({ client }) => {
-      const updated = await client.query(`UPDATE business_records SET data=$1::jsonb, version=version+1, updated_by=$2, updated_at=now() WHERE id=$3 AND organisation_id=$4 AND workspace_id=$5 AND version=$6 AND deleted_at IS NULL RETURNING id::text, module, entity, record_key AS "recordKey", data, version, created_at AS "createdAt", updated_at AS "updatedAt"`, [JSON.stringify(merged), tenant.membership.userId, id, tenant.scope.organisationId, tenant.scope.workspaceId, body.expectedVersion]);
+      const updated = await client.query(`UPDATE business_records SET data=$1::jsonb, version=version+1, updated_by=$2, updated_at=now() WHERE id=$3 AND organisation_id=$4 AND workspace_id=$5 AND version=$6 AND deleted_at IS NULL AND (cardinality($7::uuid[])=0 OR branch_id IS NULL OR branch_id=ANY($7::uuid[])) AND ${businessRecordVisibilityPredicate(8)} RETURNING id::text, module, entity, record_key AS "recordKey", data, version, created_at AS "createdAt", updated_at AS "updatedAt"`, [JSON.stringify(merged), tenant.membership.userId, id, tenant.scope.organisationId, tenant.scope.workspaceId, body.expectedVersion, tenant.membership.branchIds, ...businessRecordVisibilityParameters(tenant.membership, requireAuth(request).email)]);
       if (!updated.rows[0]) throw Object.assign(new Error("Record has changed; reload before retrying."), { statusCode: 409, code: "VERSION_CONFLICT" });
       await writeAudit(client, tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.userId, "updated", old.module, old.entity, id, `Updated ${old.entity}`, request.requestId);
       return updated.rows[0];
     });
-    response.json({ data: result });
+    response.json({ data: { ...result, data: maskSensitiveData(result.data, tenant.membership.permissions) } });
   } catch (error) { next(error); }
 });
 
@@ -521,11 +543,11 @@ app.delete("/api/v1/records/:id", authenticate, requireTenant, async (request, r
   try {
     const tenant = request.tenant!;
     const id = z.string().uuid().parse(request.params.id);
-    const row = await withTenant(tenant.membership, tenant.scope, async ({ client }) => { const result = await client.query(`SELECT module, entity, data, version FROM business_records WHERE id=$1 AND organisation_id=$2 AND workspace_id=$3 AND deleted_at IS NULL`, [id, tenant.scope.organisationId, tenant.scope.workspaceId]); return result.rows[0]; });
+    const row = await withTenant(tenant.membership, tenant.scope, async ({ client }) => { const result = await client.query(`SELECT module, entity, data, version FROM business_records WHERE id=$1 AND organisation_id=$2 AND workspace_id=$3 AND deleted_at IS NULL AND (cardinality($4::uuid[])=0 OR branch_id IS NULL OR branch_id=ANY($4::uuid[])) AND ${businessRecordVisibilityPredicate(5)}`, [id, tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.branchIds, ...businessRecordVisibilityParameters(tenant.membership, requireAuth(request).email)]); return result.rows[0]; });
     if (!row) throw Object.assign(new Error("Record not found."), { statusCode: 404, code: "NOT_FOUND" });
     assertTenantPermission(tenant.membership, tenant.scope, `${row.module}:delete`);
     if (row.module === "books" && row.entity === "journal" && (row.data as Record<string, unknown>).status === "Posted") throw Object.assign(new Error("Posted journals cannot be deleted."), { statusCode: 409, code: "IMMUTABLE_RECORD" });
-    await withTenant(tenant.membership, tenant.scope, async ({ client }) => { await client.query(`UPDATE business_records SET deleted_at=now(), updated_at=now(), updated_by=$1, version=version+1 WHERE id=$2 AND organisation_id=$3 AND workspace_id=$4 AND version=$5 AND deleted_at IS NULL`, [tenant.membership.userId, id, tenant.scope.organisationId, tenant.scope.workspaceId, row.version]); await writeAudit(client, tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.userId, "deleted", row.module, row.entity, id, `Soft-deleted ${row.entity}`, request.requestId); });
+    await withTenant(tenant.membership, tenant.scope, async ({ client }) => { const deleted = await client.query(`UPDATE business_records SET deleted_at=now(), updated_at=now(), updated_by=$1, version=version+1 WHERE id=$2 AND organisation_id=$3 AND workspace_id=$4 AND version=$5 AND deleted_at IS NULL AND (cardinality($6::uuid[])=0 OR branch_id IS NULL OR branch_id=ANY($6::uuid[])) AND ${businessRecordVisibilityPredicate(7)}`, [tenant.membership.userId, id, tenant.scope.organisationId, tenant.scope.workspaceId, row.version, tenant.membership.branchIds, ...businessRecordVisibilityParameters(tenant.membership, requireAuth(request).email)]); if (!deleted.rowCount) throw Object.assign(new Error("Record not found."), { statusCode: 404, code: "NOT_FOUND" }); await writeAudit(client, tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.userId, "deleted", row.module, row.entity, id, `Soft-deleted ${row.entity}`, request.requestId); });
     response.status(204).end();
   } catch (error) { next(error); }
 });
@@ -538,7 +560,7 @@ app.post("/api/v1/crm/leads/:id/convert", authenticate, requireTenant, async (re
     const leadId = z.string().uuid().parse(request.params.id);
     z.object({ confirm: z.literal(true) }).parse(request.body);
     const result = await withTenant(tenant.membership, tenant.scope, async ({ client }) => {
-      const selected = await client.query(`SELECT id::text,data,version FROM business_records WHERE id=$1 AND organisation_id=$2 AND workspace_id=$3 AND module='crm' AND entity='lead' AND deleted_at IS NULL FOR UPDATE`, [leadId, tenant.scope.organisationId, tenant.scope.workspaceId]);
+      const selected = await client.query(`SELECT id::text,data,version FROM business_records WHERE id=$1 AND organisation_id=$2 AND workspace_id=$3 AND module='crm' AND entity='lead' AND deleted_at IS NULL AND (cardinality($4::uuid[])=0 OR branch_id IS NULL OR branch_id=ANY($4::uuid[])) AND ${businessRecordVisibilityPredicate(5)} FOR UPDATE`, [leadId, tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.branchIds, ...businessRecordVisibilityParameters(tenant.membership, requireAuth(request).email)]);
       const row = selected.rows[0];
       if (!row) throw Object.assign(new Error("Lead not found."), { statusCode: 404, code: "NOT_FOUND" });
       const lead = row.data as Record<string, unknown>;
@@ -571,15 +593,15 @@ app.post("/api/v1/crm/deals/:id/handoff", authenticate, requireTenant, async (re
     const dealId = z.string().uuid().parse(request.params.id);
     z.object({ confirm: z.literal(true), createDraftInvoice: z.literal(true) }).parse(request.body);
     const result = await withTenant(tenant.membership, tenant.scope, async ({ client }) => {
-      const selected = await client.query(`SELECT id::text, data, version FROM business_records WHERE id=$1 AND organisation_id=$2 AND workspace_id=$3 AND module='crm' AND entity='deal' AND deleted_at IS NULL FOR UPDATE`, [dealId, tenant.scope.organisationId, tenant.scope.workspaceId]);
+      const selected = await client.query(`SELECT id::text, data, version FROM business_records WHERE id=$1 AND organisation_id=$2 AND workspace_id=$3 AND module='crm' AND entity='deal' AND deleted_at IS NULL AND (cardinality($4::uuid[])=0 OR branch_id IS NULL OR branch_id=ANY($4::uuid[])) AND ${businessRecordVisibilityPredicate(5)} FOR UPDATE`, [dealId, tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.branchIds, ...businessRecordVisibilityParameters(tenant.membership, requireAuth(request).email)]);
       const dealRow = selected.rows[0];
       if (!dealRow) throw Object.assign(new Error("Deal not found."), { statusCode: 404, code: "NOT_FOUND" });
       const deal = dealRow.data as Record<string, unknown>;
       if (deal.stage !== "Won") throw Object.assign(new Error("Only a Won deal can be handed off."), { statusCode: 409, code: "INVALID_HANDOFF_STATE" });
-      const existingInvoice = await client.query(`SELECT id::text, data FROM business_records WHERE organisation_id=$1 AND workspace_id=$2 AND module='books' AND entity='invoice' AND data->>'sourceDealId'=$3 AND deleted_at IS NULL LIMIT 1`, [tenant.scope.organisationId, tenant.scope.workspaceId, dealId]);
-      if (existingInvoice.rows[0]) return { customerId: String((existingInvoice.rows[0].data as Record<string, unknown>).customerId), invoice: existingInvoice.rows[0], reused: true };
+      const existingInvoice = await client.query(`SELECT id::text, data FROM business_records WHERE organisation_id=$1 AND workspace_id=$2 AND module='books' AND entity='invoice' AND data->>'sourceDealId'=$3 AND deleted_at IS NULL AND (cardinality($4::uuid[])=0 OR branch_id IS NULL OR branch_id=ANY($4::uuid[])) AND ${businessRecordVisibilityPredicate(5)} LIMIT 1`, [tenant.scope.organisationId, tenant.scope.workspaceId, dealId, tenant.membership.branchIds, ...businessRecordVisibilityParameters(tenant.membership, requireAuth(request).email)]);
+      if (existingInvoice.rows[0]) return { customerId: String((existingInvoice.rows[0].data as Record<string, unknown>).customerId), invoice: { ...existingInvoice.rows[0], data: maskSensitiveData(existingInvoice.rows[0].data, tenant.membership.permissions) }, reused: true };
       const accountName = z.string().min(1).max(200).parse(deal.account);
-      const foundCustomer = await client.query(`SELECT id::text, data FROM business_records WHERE organisation_id=$1 AND workspace_id=$2 AND module='books' AND entity='party' AND lower(data->>'name')=lower($3) AND data->>'type'='Customer' AND deleted_at IS NULL LIMIT 1 FOR UPDATE`, [tenant.scope.organisationId, tenant.scope.workspaceId, accountName]);
+      const foundCustomer = await client.query(`SELECT id::text, data FROM business_records WHERE organisation_id=$1 AND workspace_id=$2 AND module='books' AND entity='party' AND lower(data->>'name')=lower($3) AND data->>'type'='Customer' AND deleted_at IS NULL AND (cardinality($4::uuid[])=0 OR branch_id IS NULL OR branch_id=ANY($4::uuid[])) AND ${businessRecordVisibilityPredicate(5)} LIMIT 1 FOR UPDATE`, [tenant.scope.organisationId, tenant.scope.workspaceId, accountName, tenant.membership.branchIds, ...businessRecordVisibilityParameters(tenant.membership, requireAuth(request).email)]);
       let customerId = foundCustomer.rows[0]?.id as string | undefined;
       if (!customerId) {
         const partyData = { type: "Customer", name: accountName, email: "", phone: "", gstin: "", city: "", balance: "0.00", paymentTerms: "Net 30", sourceDealId: dealId };
@@ -596,7 +618,7 @@ app.post("/api/v1/crm/deals/:id/handoff", authenticate, requireTenant, async (re
       const invoiceData = validateCreateRecord("books", "invoice", { number: invoiceNumber, customerId, customer: accountName, sourceDealId: dealId, issuedOn: date.toISOString().slice(0,10), dueOn: due.toISOString().slice(0,10), lines: [{ description: String(deal.name ?? "Services"), quantity: 1, unitPrice: amount.toFixed(2), taxRate, taxType: String(settings.taxMode ?? "CGST_SGST") === "IGST" ? "IGST" : "CGST_SGST" }] });
       const insertedInvoice = await client.query(`INSERT INTO business_records (organisation_id,workspace_id,branch_id,module,entity,record_key,data,created_by,updated_by) VALUES ($1,$2,$3,'books','invoice',$4,$5::jsonb,$6,$6) RETURNING id::text, data, version, created_at AS "createdAt", updated_at AS "updatedAt"`, [tenant.scope.organisationId, tenant.scope.workspaceId, tenant.scope.branchId ?? null, invoiceNumber, JSON.stringify(invoiceData), tenant.membership.userId]);
       await writeAudit(client, tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.userId, "created", "books", "invoice", insertedInvoice.rows[0]!.id, `Created draft invoice for won CRM deal ${String(deal.name ?? dealId)}`, request.requestId);
-      return { customerId, invoice: insertedInvoice.rows[0], reused: false };
+      return { customerId, invoice: { ...insertedInvoice.rows[0], data: maskSensitiveData(insertedInvoice.rows[0]!.data, tenant.membership.permissions) }, reused: false };
     }, "SERIALIZABLE");
     response.status(result.reused ? 200 : 201).json({ data: result, message: result.reused ? "Handoff already completed; existing invoice returned." : "Customer and draft invoice created." });
   } catch (error) { next(error); }
@@ -609,10 +631,11 @@ app.get("/api/v1/search", authenticate, requireTenant, async (request, response,
     const allowed = [...modules].filter(module => allowsTenantPermission(tenant.membership, tenant.scope, `${module}:read`));
     const cursor = parseCursor(request.query.cursor ? String(request.query.cursor) : undefined);
     const limit = pageSizeSchema.parse(request.query.limit);
-    const rows = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(`SELECT id::text, module, entity, record_key AS "recordKey", data, updated_at AS "updatedAt" FROM business_records WHERE organisation_id=$1 AND workspace_id=$2 AND module=ANY($3::text[]) AND deleted_at IS NULL AND data::text ILIKE $4 AND (cardinality($5::uuid[]) = 0 OR branch_id IS NULL OR branch_id = ANY($5::uuid[])) AND ($6::timestamptz IS NULL OR (updated_at,id) < ($6::timestamptz,$7::uuid)) ORDER BY updated_at DESC,id DESC LIMIT $8`, [tenant.scope.organisationId, tenant.scope.workspaceId, allowed, `%${escapeLike(q)}%`, tenant.membership.branchIds, cursor?.updatedAt ?? null, cursor?.id ?? null, limit + 1])).rows);
     const canReadPayroll = allowsTenantPermission(tenant.membership, tenant.scope, "people:payroll-read");
+    const scopeParameters = businessRecordVisibilityParameters(tenant.membership, requireAuth(request).email);
+    const rows = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(`SELECT id::text, module, entity, record_key AS "recordKey", data, updated_at AS "updatedAt" FROM business_records WHERE organisation_id=$1 AND workspace_id=$2 AND module=ANY($3::text[]) AND deleted_at IS NULL AND public.soho_searchable_json(data,$18::text[])::text ILIKE $4 AND (cardinality($5::uuid[]) = 0 OR branch_id IS NULL OR branch_id = ANY($5::uuid[])) AND ($6::timestamptz IS NULL OR (updated_at,id) < ($6::timestamptz,$7::uuid)) AND ${businessRecordVisibilityPredicate(9)} AND ($17::boolean OR entity <> 'payrollLite') ORDER BY updated_at DESC,id DESC LIMIT $8`, [tenant.scope.organisationId, tenant.scope.workspaceId, allowed, `%${escapeLike(q)}%`, tenant.membership.branchIds, cursor?.updatedAt ?? null, cursor?.id ?? null, limit + 1, ...scopeParameters, canReadPayroll, tenant.membership.permissions])).rows);
     const pageRows = rows.slice(0, limit);
-    response.json({ data: pageRows.filter(row => canReadPayroll || !(row.module === "people" && row.entity === "payrollLite")).map(row => redactRecord(row, tenant.membership.permissions)), nextCursor: rows.length > limit ? makeCursor(pageRows.at(-1)!.updatedAt, pageRows.at(-1)!.id) : null, limit });
+    response.json({ data: pageRows.map(row => ({ ...row, data: maskSensitiveData(row.data, tenant.membership.permissions) })), nextCursor: rows.length > limit ? makeCursor(pageRows.at(-1)!.updatedAt, pageRows.at(-1)!.id) : null, limit });
   } catch (error) { next(error); }
 });
 
@@ -668,15 +691,15 @@ async function writeAudit(client: import("pg").PoolClient, organisationId: strin
   await client.query("INSERT INTO audit_events (organisation_id,workspace_id,actor_user_id,action,module,entity,record_id,summary,request_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)", [organisationId, workspaceId, actorId, action, module, entity, recordId, summary.slice(0, 300), requestId ?? null]);
 }
 function escapeLike(value: string) { return value.replace(/[\\%_]/g, character => `\\${character}`); }
+function csvCell(value: unknown): string {
+  let text = typeof value === "string" ? value : JSON.stringify(value ?? "");
+  if (/^\s*[=+\-@]/.test(text)) text = `'${text}`;
+  return `"${text.replace(/"/g, '""')}"`;
+}
 function isHealthProbe(path: string): boolean { return new Set(["/health", "/api/health", "/api/v1/health", "/ready", "/api/ready", "/api/v1/ready", "/health/live", "/api/v1/health/live", "/health/ready", "/api/v1/health/ready", "/health/capabilities", "/api/v1/health/capabilities"]).has(path); }
 
 async function reauthenticateMemberAction(request: Request, currentPassword: string, otp?: string): Promise<void> { const user = requireAuth(request); if (!await verifyAccountPassword(user.userId, user.email, currentPassword, otp)) throw Object.assign(new Error("Current password and authenticator code are required for this security-sensitive action."), { statusCode: 401, code: "REAUTHENTICATION_FAILED" }); }
 function assertAssignableBranches(tenant: NonNullable<Request["tenant"]>, branchIds: string[]): void { const allowed = tenant.membership.branchIds; if (allowed.length && (!branchIds.length || branchIds.some(id => !allowed.includes(id)))) throw Object.assign(new Error("Assigned branches must remain within your branch scope; an empty list would grant all branches."), { statusCode: 403, code: "FORBIDDEN_BRANCH" }); }
-function redactRecord<T extends { module?: string; entity?: string; data?: Record<string, unknown> }>(record: T, permissions: readonly string[]): T {
-  if (hasPermission(permissions, "people:payroll-read") || !record.data) return record;
-  if (record.module === "people") { const { salaryBand: _salaryBand, salary: _salary, compensation: _compensation, ...data } = record.data; return { ...record, data } as T; }
-  return record;
-}
 function optionalAuthenticate(request: Request, response: Response, next: NextFunction): void {
   const hasAccessCredential = request.headers.authorization?.startsWith("Bearer ") || Boolean(request.cookies?.[ACCESS_COOKIE_NAME]);
   if (hasAccessCredential) { void authenticate(request, response, next); return; }
