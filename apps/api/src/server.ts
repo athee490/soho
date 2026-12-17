@@ -60,7 +60,11 @@ app.post("/api/v1/files/upload", authenticate, requireTenant, async (request, re
     if (!content.length) throw Object.assign(new Error("Upload body is empty."), { statusCode: 400, code: "EMPTY_UPLOAD" });
     const filename = request.header("x-file-name") ?? "upload"; const mimeType = request.header("content-type") ?? "application/octet-stream";
     const stored = await putObject({ organisationId: tenant.scope.organisationId, content, filename });
-    const row = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(`INSERT INTO file_objects (organisation_id,workspace_id,object_key,version,original_name,mime_type,byte_size,sha256,scan_status,created_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending',$9) RETURNING id::text,object_key AS "objectKey",version,original_name AS "originalName",mime_type AS "mimeType",byte_size AS "byteSize",sha256,scan_status AS "scanStatus",created_at AS "createdAt"`, [tenant.scope.organisationId, tenant.scope.workspaceId, stored.objectId, stored.version, stored.filename, mimeType, stored.bytes, stored.checksum, tenant.membership.userId])).rows[0]);
+    const row = await withTenant(tenant.membership, tenant.scope, async ({ client }) => {
+      const result = await client.query(`INSERT INTO file_objects (organisation_id,workspace_id,object_key,version,original_name,mime_type,byte_size,sha256,scan_status,created_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending',$9) RETURNING id::text,object_key AS "objectKey",version,original_name AS "originalName",mime_type AS "mimeType",byte_size AS "byteSize",sha256,scan_status AS "scanStatus",created_at AS "createdAt"`, [tenant.scope.organisationId, tenant.scope.workspaceId, stored.objectId, stored.version, stored.filename, mimeType, stored.bytes, stored.checksum, tenant.membership.userId]);
+      await client.query(`INSERT INTO durable_jobs (kind,payload,idempotency_key,trace_id) VALUES ('file.scan',$1::jsonb,$2,$3) ON CONFLICT (idempotency_key) DO NOTHING`, [JSON.stringify({ organisationId: tenant.scope.organisationId, workspaceId: tenant.scope.workspaceId, objectKey: stored.objectId, version: stored.version }), `file-scan:${tenant.scope.organisationId}:${stored.objectId}:${stored.version}`, request.requestId]);
+      return result.rows[0];
+    });
     response.status(201).json({ data: row, message: "File is quarantined until the scanner records a clean verdict." });
   } catch (error) { next(error); }
 });
