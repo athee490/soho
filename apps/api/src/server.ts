@@ -93,6 +93,7 @@ const loginAccountLimiter = createFixedWindowLimiter(Number(process.env.MFA_MAX_
 const mfaVerificationLimiter = createFixedWindowLimiter(Number(process.env.MFA_MAX_ATTEMPTS ?? 5), Number(process.env.MFA_WINDOW_MS ?? 900_000), Date.now, request => `${request.auth?.userId ?? "unknown"}:${request.ip || request.socket.remoteAddress || "unknown"}`);
 app.post("/api/v1/auth/login", loginLimiter, loginAccountLimiter, async (request, response, next) => { try { const userAgent = request.get("user-agent"); const existingDeviceKey = request.cookies?.[DEVICE_COOKIE_NAME]; const deviceKey = typeof existingDeviceKey === "string" && /^[A-Za-z0-9_-]{43}$/.test(existingDeviceKey) ? existingDeviceKey : crypto.randomBytes(32).toString("base64url"); const result = await login(request.body, request.deployment?.organisationId, userAgent ?? "Browser", { ...(request.ip ? { sourceIp: request.ip } : {}), ...(userAgent ? { userAgent } : {}), ...(request.requestId ? { requestId: request.requestId } : {}), deviceKey }); const memberships = await pool.query(`SELECT organisation_id AS "organisationId", organisation_name AS "organisationName", workspace_id AS "workspaceId", workspace_name AS "workspaceName", role, branch_ids AS "branchIds" FROM soho_list_memberships($1)`, [result.user.id]); const scopedMemberships = scopeMembershipsToDeployment(memberships.rows, request.deployment?.organisationId); const mfaRequired = scopedMemberships.some((membership: { role: string }) => isMfaRequiredRole(membership.role)); response.cookie(DEVICE_COOKIE_NAME, deviceKey, { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "strict", path: "/", maxAge: 90 * 24 * 60 * 60 * 1000 }); setSessionCookies(response, result); response.json({ user: result.user, memberships: scopedMemberships, mfaEnabled: result.mfaEnabled, mfaRequired, mfaRequiredRoles: mfaPolicyRoles(), expiresAt: result.expiresAt.toISOString(), securityNotice: result.newDevice ? "A sign-in from a new browser was detected. Review Devices & sessions if this was not you." : null }); } catch (error) { next(error); } });
 app.post("/api/v1/auth/recovery/complete", recoverySourceLimiter, recoveryAccountLimiter, recoveryProgressiveDelay, async (request, response, next) => {
+  response.setHeader("Cache-Control", "no-store, private");
   try {
     const input = z.object({ email: z.string().email().max(320), recoveryCode: z.string().regex(/^[A-Za-z0-9_-]{40,60}$/), newPassword: z.string().min(14).max(256) }).parse(request.body);
     assertPasswordPolicy(input.newPassword);
@@ -124,6 +125,7 @@ app.post("/api/v1/auth/password/change", authenticate, mfaVerificationLimiter, a
   } catch (error) { next(error); }
 });
 app.post("/api/v1/auth/recovery-codes", authenticate, mfaVerificationLimiter, async (request, response, next) => {
+  response.setHeader("Cache-Control", "no-store, private");
   try {
     const user = requireAuth(request);
     const input = z.object({ currentPassword: z.string().min(1).max(256), otp: z.string().regex(/^\d{6}$/).optional() }).parse(request.body);

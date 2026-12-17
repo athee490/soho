@@ -264,7 +264,7 @@ ASVS mapping, external penetration test/retest, privacy lifecycle, load/soak and
 
 ## Current next item
 
-`ID-022` is next: offline recovery and administrator reset. `ID-021` closed with migration 030, a startup guard that rejects non-local providers, normalized email lookup, and offline acceptance checks. Its evidence record documents test results, the migration checksum, preview boundary, and deployment status.
+`ID-022` is complete: **16/32 Stage 2 tasks and 16/170 tasks overall**. Offline single-use recovery codes remain hashed; administrator password reset now runs only through the root/sudo host console, with exact account confirmation, hidden repeated password entry, Argon2id hashing, session revocation, disabled-account preservation, and operator/time audit. Acceptance details are in [`2026-12-offline-password-recovery-id-022.md`](implementation/2026-12-offline-password-recovery-id-022.md). **Next item:** `ID-023`, QR member invitation lifecycle.
 
 
 ## Progress update — 2026-12-17

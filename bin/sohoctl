@@ -1,6 +1,39 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
-case "${1:-}" in
- user) [[ "${2:-}" == reset-password ]] || { echo 'Usage: sohoctl user reset-password' >&2; exit 2; }; exec docker compose run --rm --no-deps -e SOHO_ALLOW_SUDO=true api node apps/api/dist/reset-password.js ;;
- *) echo 'Usage: sohoctl user reset-password' >&2; exit 2;;
-esac
+
+if [[ "${1:-}" != "user" || "${2:-}" != "reset-password" || $# -ne 2 ]]; then
+  echo 'Usage: sohoctl user reset-password' >&2
+  exit 2
+fi
+if (( EUID != 0 )); then
+  echo 'Password reset requires root or sudo. Run: sudo ./bin/sohoctl user reset-password' >&2
+  exit 1
+fi
+if [[ ! -r /dev/tty ]]; then
+  echo 'Password reset requires an interactive host-console terminal.' >&2
+  exit 1
+fi
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+IFS= read -r -p 'Account email: ' email </dev/tty
+IFS= read -r -p 'Type the exact account email again to confirm: ' email_confirmation </dev/tty
+if [[ -z "$email" || "$email_confirmation" != "$email" ]]; then
+  echo 'Account email confirmation did not match exactly; no password was changed.' >&2
+  exit 1
+fi
+
+IFS= read -r -s -p 'New password (input hidden): ' new_password </dev/tty
+printf '\n' >/dev/tty
+IFS= read -r -s -p 'Re-enter new password (input hidden): ' password_confirmation </dev/tty
+printf '\n' >/dev/tty
+if [[ -z "$new_password" || "$password_confirmation" != "$new_password" ]]; then
+  echo 'Password entries did not match; no password was changed.' >&2
+  exit 1
+fi
+
+operator="${SUDO_USER:-$(id -un)}"
+printf '%s\0' "$email" "$email_confirmation" "$new_password" "$password_confirmation" "$operator" \
+  | docker compose run --rm --no-deps -T db-migrate node apps/api/dist/reset-password.js --stdin
+unset new_password password_confirmation

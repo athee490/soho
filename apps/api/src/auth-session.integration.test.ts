@@ -461,6 +461,7 @@ describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery",
     const signedIn = await login();
     const issued = await httpJson("/api/v1/auth/recovery-codes", { currentPassword: "Valid-Test-Password-42!" }, signedIn.cookies);
     expect(issued.status, JSON.stringify(issued.data)).toBe(200);
+    expect(issued.headers["cache-control"]).toContain("no-store");
     const codes = issued.data.data.codes as string[];
     expect(codes).toHaveLength(10);
     const firstSessionId = await sessionIdFrom(signedIn.cookies);
@@ -473,6 +474,7 @@ describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery",
     const newPassword = "New-Password-For-ID004!";
     const recovered = await httpJson("/api/v1/auth/recovery/complete", { email: "session-owner@example.test", recoveryCode: codes[0], newPassword });
     expect(recovered.status).toBe(202);
+    expect(recovered.headers["cache-control"]).toContain("no-store");
     expect(recovered.data.message).toContain("If the offline recovery details were valid");
     expect((await httpJson("/api/v1/auth/me", undefined, signedIn.cookies)).status).toBe(401);
     expect((await httpJson("/api/v1/auth/me", undefined, secondDevice.cookies)).status).toBe(401);
@@ -485,8 +487,40 @@ describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery",
     const replay = await httpJson("/api/v1/auth/recovery/complete", { email: "session-owner@example.test", recoveryCode: codes[0], newPassword: "Replay-Password-For-004!" });
     expect(replay.status).toBe(recovered.status);
     expect(replay.data).toEqual(recovered.data);
+    const invalidCode = await httpJson("/api/v1/auth/recovery/complete", { email: "session-owner@example.test", recoveryCode: "A".repeat(43), newPassword: "Invalid-Code-Password-42!" });
+    expect(invalidCode.status).toBe(recovered.status);
+    expect(invalidCode.data).toEqual(recovered.data);
     expect((await login()).status).toBe(401);
     expect((await httpJson("/api/v1/auth/login", { email: "session-owner@example.test", password: newPassword })).status).toBe(200);
+
+    await pool!.query("UPDATE users SET active=false WHERE email='session-owner@example.test'");
+    const disabledAccount = await httpJson("/api/v1/auth/recovery/complete", { email: "session-owner@example.test", recoveryCode: codes[1], newPassword: "Disabled-Account-Password-42!" });
+    expect(disabledAccount.status).toBe(recovered.status);
+    expect(disabledAccount.data).toEqual(recovered.data);
+  }, 30000);
+
+  it("consumes one password recovery code atomically when two requests race", async () => {
+    const signedIn = await login();
+    const issued = await httpJson("/api/v1/auth/recovery-codes", { currentPassword: "Valid-Test-Password-42!" }, signedIn.cookies);
+    expect(issued.status).toBe(200);
+    const recoveryCode = (issued.data.data.codes as string[])[0]!;
+    const firstPassword = "Race-Password-First-42!";
+    const secondPassword = "Race-Password-Second-42!";
+    const [first, second] = await Promise.all([
+      httpJson("/api/v1/auth/recovery/complete", { email: "session-owner@example.test", recoveryCode, newPassword: firstPassword }),
+      httpJson("/api/v1/auth/recovery/complete", { email: "session-owner@example.test", recoveryCode, newPassword: secondPassword }),
+    ]);
+    expect(first.status).toBe(202);
+    expect(second.status).toBe(202);
+    expect(first.data).toEqual(second.data);
+    expect((await httpJson("/api/v1/auth/me", undefined, signedIn.cookies)).status).toBe(401);
+    const loginResults = await Promise.all([
+      httpJson("/api/v1/auth/login", { email: "session-owner@example.test", password: firstPassword }),
+      httpJson("/api/v1/auth/login", { email: "session-owner@example.test", password: secondPassword }),
+    ]);
+    expect(loginResults.map(result => result.status).sort()).toEqual([200, 401]);
+    const consumed = await pool!.query<{ consumed_at: Date | null }>("SELECT consumed_at FROM account_recovery_codes WHERE code_hash=$1", [digest(recoveryCode)]);
+    expect(consumed.rows[0]?.consumed_at).toBeTruthy();
   }, 30000);
 
   it("rehashes a changed password with Argon2id and revokes every existing session", async () => {
@@ -612,6 +646,56 @@ describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery",
     const tenantAudit = await pool!.query<{ action: string; summary: string }>("SELECT action,summary FROM audit_events WHERE action='mfa_admin_reset' AND module='identity'");
     expect(tenantAudit.rows[0]).toMatchObject({ action: "mfa_admin_reset", summary: "MFA reset by an operator." });
     expect(event.rows[0]?.occurred_at).toBeTruthy();
+  }, 30000);
+
+  it("restricts host-console password reset to the admin database path, audits the operator and revokes sessions", async () => {
+    const firstSession = await login();
+    const secondSession = await login();
+    const sessionIds = [await sessionIdFrom(firstSession.cookies), await sessionIdFrom(secondSession.cookies)];
+    const before = await pool!.query<{ password_hash: string }>("SELECT password_hash FROM users WHERE email='session-owner@example.test'");
+    const publicAttempt = await httpJson("/api/v1/auth/reset-password", { email: "session-owner@example.test", newPassword: "Public-Attempt-Password-42!" });
+    expect(publicAttempt.status).toBe(404);
+    const afterPublicAttempt = await pool!.query<{ password_hash: string }>("SELECT password_hash FROM users WHERE email='session-owner@example.test'");
+    expect(afterPublicAttempt.rows[0]?.password_hash).toBe(before.rows[0]?.password_hash);
+
+    const grants = await pool!.query<{ app_execute: boolean; public_execute: boolean }>(`
+      SELECT has_function_privilege('soho_app','public.soho_reset_password(text,text,text)','EXECUTE') AS app_execute,
+        EXISTS (
+          SELECT 1 FROM pg_proc AS procedure
+          CROSS JOIN LATERAL aclexplode(coalesce(procedure.proacl,acldefault('f',procedure.proowner))) AS grant_row
+          WHERE procedure.oid='public.soho_reset_password(text,text,text)'::regprocedure
+            AND grant_row.grantee=0 AND grant_row.privilege_type='EXECUTE'
+        ) AS public_execute
+    `);
+    expect(grants.rows[0]).toEqual({ app_execute: false, public_execute: false });
+
+    const newPassword = "Admin-Reset-Password-42!";
+    const newHash = await hashPassword(newPassword);
+    const reset = await pool!.query<{ reset: boolean }>("SELECT public.soho_reset_password($1,$2,$3) AS reset", ["session-owner@example.test", newHash, "Integration Host Operator"]);
+    expect(reset.rows[0]?.reset).toBe(true);
+    expect((await httpJson("/api/v1/auth/me", undefined, firstSession.cookies)).status).toBe(401);
+    expect((await httpJson("/api/v1/auth/me", undefined, secondSession.cookies)).status).toBe(401);
+    const revoked = await pool!.query<{ revoked_at: Date | null }>("SELECT revoked_at FROM auth_sessions WHERE id=ANY($1::uuid[]) ORDER BY id", [sessionIds]);
+    expect(revoked.rows).toHaveLength(2);
+    expect(revoked.rows.every(row => row.revoked_at !== null)).toBe(true);
+    const stored = await pool!.query<{ password_hash: string; active: boolean }>("SELECT password_hash,active FROM users WHERE email='session-owner@example.test'");
+    expect(stored.rows[0]?.password_hash.startsWith("$argon2id$")).toBe(true);
+    expect(stored.rows[0]?.active).toBe(true);
+    expect((await httpJson("/api/v1/auth/login", { email: "session-owner@example.test", password: "Valid-Test-Password-42!" })).status).toBe(401);
+    expect((await httpJson("/api/v1/auth/login", { email: "session-owner@example.test", password: newPassword })).status).toBe(200);
+
+    const event = await pool!.query<{ event_type: string; operator_label: string; details: string; occurred_at: Date }>("SELECT event_type,operator_label,details,occurred_at FROM auth_security_events WHERE user_id=(SELECT id FROM users WHERE email='session-owner@example.test') AND event_type='password_admin_reset'");
+    expect(event.rows[0]).toMatchObject({ event_type: "password_admin_reset", operator_label: "Integration Host Operator", details: "Password reset by host-console operator; account active state was preserved." });
+    expect(event.rows[0]?.details).not.toContain(newPassword);
+    expect(event.rows[0]?.occurred_at).toBeTruthy();
+    const tenantAudit = await pool!.query<{ action: string; summary: string; actor_user_id: string | null }>("SELECT action,summary,actor_user_id FROM audit_events WHERE action='password_admin_reset' AND module='identity' AND entity='security_event'");
+    expect(tenantAudit.rows[0]).toMatchObject({ action: "password_admin_reset", summary: "Password reset by a host-console operator.", actor_user_id: null });
+
+    await pool!.query("UPDATE users SET active=false WHERE email='session-owner@example.test'");
+    const secondReset = await pool!.query<{ reset: boolean }>("SELECT public.soho_reset_password($1,$2,$3) AS reset", ["session-owner@example.test", await hashPassword("Still-Disabled-Password-42!"), "Integration Host Operator"]);
+    expect(secondReset.rows[0]?.reset).toBe(true);
+    const disabledUser = await pool!.query<{ active: boolean }>("SELECT active FROM users WHERE email='session-owner@example.test'");
+    expect(disabledUser.rows[0]?.active).toBe(false);
   }, 30000);
 
   it("rate-limits repeated account login verification attempts", async () => {
