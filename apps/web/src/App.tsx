@@ -100,7 +100,10 @@ export default function App() {
       const row = (scopedData[collection] as unknown as (Record<string, unknown> & { id: string; version?: number })[]).find(item => item.id === id);
       if (!row) { showToast("Record is no longer available in this organisation."); return; }
       const version = Number(row.version ?? 1);
-      void persistPatch(collection, id, changes, version, membership).then(() => refreshWorkspace(membership)).then(workspace => { setServerData(workspace); showToast("Saved by the organisation API."); }).catch(error => showToast(error instanceof Error ? error.message : "The server rejected this update."));
+      const target = mapping[collection];
+      const deskStatus: Record<string, string> = { Open: "open", "In progress": "in_progress", "Pending customer": "pending", Resolved: "resolved", Closed: "closed" };
+      const normalizedChanges = target.module === "desk" ? { ...changes, ...(typeof changes.status === "string" && deskStatus[changes.status] ? { status: deskStatus[changes.status] } : {}), ...(typeof changes.priority === "string" ? { priority: changes.priority.toLowerCase() } : {}) } : changes;
+      void persistPatch(collection, id, normalizedChanges, version, membership).then(() => refreshWorkspace(membership)).then(workspace => { setServerData(workspace); showToast("Saved by the organisation API."); }).catch(error => showToast(error instanceof Error ? error.message : "The server rejected this update."));
       return;
     }
     setData(previous => {

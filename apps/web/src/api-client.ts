@@ -42,7 +42,30 @@ export async function loadWorkspace(scope: ApiScope): Promise<DemoState> {
   const recordsByModule = await Promise.all(modules.map(async module => {
     try { return await apiClient.list(module, scope); } catch (error) { if (error instanceof Error && /permission|forbidden/i.test(error.message)) return []; throw error; }
   }));
-  const recordWithData = (record: ApiRecord) => ({ ...record.data, id: record.id, organisationId: scope.organisationId, createdAt: record.createdAt, updatedAt: record.updatedAt, version: record.version, branchId: record.branchId ?? null });
+  const recordWithData = (record: ApiRecord) => {
+    const value = { ...record.data, id: record.id, organisationId: scope.organisationId, createdAt: record.createdAt, updatedAt: record.updatedAt, version: record.version, branchId: record.branchId ?? null } as Record<string, unknown>;
+    if (record.module === "desk" && record.entity === "ticket") {
+      const statusLabels: Record<string, string> = { open: "Open", in_progress: "In progress", pending: "Pending customer", resolved: "Resolved", closed: "Closed" };
+      const priorityLabels: Record<string, string> = { low: "Low", normal: "Normal", high: "High", urgent: "Urgent" };
+      value.status = statusLabels[String(value.status)] ?? value.status ?? "Open";
+      value.priority = priorityLabels[String(value.priority)] ?? value.priority ?? "Normal";
+      value.key = value.key ?? record.recordKey ?? `SD-${record.id.slice(-6)}`;
+    }
+    if (record.module === "cliq" && record.entity === "message") {
+      value.channel = value.channel ?? value.channelName ?? value.channelId ?? "general";
+      value.sender = value.sender ?? "Workspace member";
+      value.occurredAt = value.occurredAt ?? record.createdAt;
+      value.threadCount = value.threadCount ?? 0;
+    }
+    if (record.module === "mail" && record.entity === "mailMessage") {
+      value.from = value.from ?? "workspace@soho.example";
+      value.fromName = value.fromName ?? "Workspace member";
+      value.preview = value.preview ?? String(value.body ?? "").slice(0, 160);
+      value.receivedAt = value.receivedAt ?? record.createdAt;
+      value.unread = value.unread ?? false;
+    }
+    return value;
+  };
   const all = recordsByModule.flat().map(record => ({ ...recordWithData(record), _module: record.module, _entity: record.entity }));
   const select = (module: string, entity: string) => all.filter(record => record._module === module && record._entity === entity);
   const auditRows = await requestAudit(scope).catch(() => []);

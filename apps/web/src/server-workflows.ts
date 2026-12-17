@@ -101,11 +101,15 @@ export async function persistCreate(module: ModuleKey, entity: string, values: R
   } else if (module === "crm" && entity === "lead from mail") {
     const selected = values.selected as DemoState["mail"][number];
     targetEntity = "lead"; data = { name: selected?.fromName.split(" · ")[0] || selected?.from, company: selected?.fromName.split(" · ")[1] || "Unspecified", email: selected?.from, source: "connected_mail", owner: "", status: "New" };
+  } else if (module === "desk" && entity === "ticket") {
+    targetEntity = "ticket"; data = { subject: String(values.subject), customer: String(values.customer ?? "Unassigned customer"), requester: String(values.requester), queue: String(values.queue ?? "Product support"), assignee: String(values.assignee ?? "Unassigned"), priority: String(values.priority ?? "Normal").toLowerCase(), status: "open", firstResponseDue: new Date(Date.now() + 4 * 3600000).toISOString(), resolutionDue: new Date(Date.now() + 48 * 3600000).toISOString() };
   } else if (module === "desk" && entity === "ticket from mail") {
     const selected = values.selected as DemoState["mail"][number];
-    targetEntity = "ticket"; data = { subject: selected?.subject, customer: selected?.fromName.split(" · ")[1] || "Email requester", requester: selected?.from, queue: "unassigned", assignee: "", priority: "normal", status: "open", sourceMailId: selected?.id };
+    targetEntity = "ticket"; data = { subject: selected?.subject, customer: selected?.fromName.split(" · ")[1] || "Email requester", requester: selected?.from, queue: "unassigned", assignee: "Unassigned", priority: "normal", status: "open", firstResponseDue: new Date(Date.now() + 4 * 3600000).toISOString(), resolutionDue: new Date(Date.now() + 48 * 3600000).toISOString(), sourceMailId: selected?.id };
+  } else if (module === "projects" && entity === "task") {
+    targetEntity = "task"; data = { title: String(values.title), project: String(values.project ?? "Unassigned project"), assignee: String(values.assignee ?? "Unassigned"), status: "Open", priority: String(values.priority ?? "Medium"), dueDate: String(values.dueDate ?? new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10)), estimate: Number(values.estimate ?? 0) };
   } else if (module === "projects" && entity === "task from message") {
-    const { sourceMessageId: _sourceMessageId, ...rest } = values; targetEntity = "task"; data = { ...rest, sourceMessageId: values.sourceMessageId };
+    const { sourceMessageId: _sourceMessageId, ...rest } = values; targetEntity = "task"; data = { ...rest, status: "Open", sourceMessageId: values.sourceMessageId };
   } else if (module === "cliq" && entity === "message") {
     targetEntity = "message"; data = { channel: values.channel, text: values.text, threadCount: 0 };
   } else if (module === "mail" && entity === "send") {
