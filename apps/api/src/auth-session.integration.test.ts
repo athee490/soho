@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import { createServer as createTcpServer } from "node:net";
@@ -697,6 +697,7 @@ describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery",
     }
     const memberId = roleUsers.get("employee")!;
     const branchId = (await pool!.query<{ id: string }>("SELECT id FROM branches WHERE organisation_id=$1 AND workspace_id=$2 LIMIT 1", [tenant.organisationId, tenant.workspaceId])).rows[0]!.id;
+    await pool!.query("UPDATE memberships SET branch_ids=ARRAY[$1]::uuid[] WHERE user_id=$2 AND organisation_id=$3 AND workspace_id=$4", [branchId, memberId, tenant.organisationId, tenant.workspaceId]);
     await pool!.query("INSERT INTO user_permission_grants(user_id,organisation_id,workspace_id,permission_key,effect,branch_ids,granted_by) VALUES($1,$2,$3,'books:read','allow',ARRAY[]::uuid[],$4),($1,$2,$3,'projects:read','deny',ARRAY[]::uuid[],$4),($1,$2,$3,'files:read','deny',ARRAY[]::uuid[],$4),($1,$2,$3,'books:export','allow',ARRAY[$5]::uuid[],$4)", [memberId, tenant.organisationId, tenant.workspaceId, ownerId, branchId]);
 
     const effective = async (branch: string | null = null) => (await pool!.query<{ permissions: string[] }>("SELECT public.soho_effective_permissions($1,$2,$3,$4) AS permissions", [tenant.organisationId, tenant.workspaceId, memberId, branch])).rows[0]!.permissions;
@@ -863,4 +864,94 @@ describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery",
     const audit = await pool!.query<{ action: string }>("SELECT action FROM audit_events WHERE entity='organisation' AND record_id=$1", [targetId]);
     expect(audit.rows.map(row => row.action)).toContain("transferred_owner");
   }, 60000);
+
+  it("enforces ID-012 reusable scopes, default-deny branch access, and non-impersonating role preview", async () => {
+    const { session: ownerSession, secret: ownerSecret } = await loginWithRequiredMfa();
+    const tenant = ownerSession.data.memberships[0];
+    const ownerId = ownerSession.data.user.id as string;
+    const ownerHeaders = tenantHeaders(ownerSession);
+    const branchA = (await pool!.query<{ id: string }>("INSERT INTO branches(organisation_id,workspace_id,name,state_code) VALUES($1,$2,'ID-012 allowed branch','KA') RETURNING id", [tenant.organisationId, tenant.workspaceId])).rows[0]!.id;
+    const branchB = (await pool!.query<{ id: string }>("INSERT INTO branches(organisation_id,workspace_id,name,state_code) VALUES($1,$2,'ID-012 denied branch','TN') RETURNING id", [tenant.organisationId, tenant.workspaceId])).rows[0]!.id;
+    const otherWorkspace = (await pool!.query<{ id: string }>("INSERT INTO workspaces(organisation_id,name,slug) VALUES($1,'ID-012 second workspace',$2) RETURNING id", [tenant.organisationId, `id012-second-${randomUUID()}`])).rows[0]!.id;
+    const otherBranch = (await pool!.query<{ id: string }>("INSERT INTO branches(organisation_id,workspace_id,name,state_code) VALUES($1,$2,'ID-012 second-workspace branch','MH') RETURNING id", [tenant.organisationId, otherWorkspace])).rows[0]!.id;
+    const untouchedWorkspace = (await pool!.query<{ id: string }>("INSERT INTO workspaces(organisation_id,name,slug) VALUES($1,'ID-012 untouched workspace',$2) RETURNING id", [tenant.organisationId, `id012-untouched-${randomUUID()}`])).rows[0]!.id;
+    const untouchedBranch = (await pool!.query<{ id: string }>("INSERT INTO branches(organisation_id,workspace_id,name,state_code) VALUES($1,$2,'ID-012 untouched branch','GJ') RETURNING id", [tenant.organisationId, untouchedWorkspace])).rows[0]!.id;
+    const targetId = await insertTestMember("id012-target@example.test", tenant.organisationId, tenant.workspaceId, "accountant", []);
+    await pool!.query("INSERT INTO memberships(user_id,organisation_id,workspace_id,role,branch_ids) VALUES($1,$2,$3,'manager',$4::uuid[])", [targetId, tenant.organisationId, untouchedWorkspace, [untouchedBranch]]);
+
+    const created = await httpJson("/api/v1/admin/scope-assignments", {
+      currentPassword: "Valid-Test-Password-42!", otp: totpCode(ownerSecret), name: "ID-012 Multi-workspace scope", description: "Two explicit branch assignments",
+      assignments: [{ workspaceId: tenant.workspaceId, branchIds: [branchA] }, { workspaceId: otherWorkspace, branchIds: [otherBranch] }],
+    }, ownerSession.cookies, true, ownerHeaders);
+    expect(created.status, JSON.stringify(created.data)).toBe(201);
+    expect(created.data.data.assignments.map((item: { workspaceId: string }) => item.workspaceId).sort()).toEqual([tenant.workspaceId, otherWorkspace].sort());
+
+    const beforeMe = await httpJson("/api/v1/auth/me", undefined, ownerSession.cookies);
+    const beforeSessions = await httpJson("/api/v1/auth/sessions", undefined, ownerSession.cookies);
+    const preview = await httpJson("/api/v1/admin/access/preview", { role: "accountant", workspaceId: tenant.workspaceId, branchId: branchA }, ownerSession.cookies, true, ownerHeaders);
+    expect(preview.status, JSON.stringify(preview.data)).toBe(200);
+    expect(preview.data.data).toMatchObject({ role: "accountant", workspaceId: tenant.workspaceId, branchId: branchA, previewOnly: true, sessionChanged: false });
+    expect(preview.data.data.permissions).toContain("books:export");
+    const afterMe = await httpJson("/api/v1/auth/me", undefined, ownerSession.cookies);
+    const afterSessions = await httpJson("/api/v1/auth/sessions", undefined, ownerSession.cookies);
+    expect(afterMe.data.memberships.map((item: { role: string; organisationId: string; workspaceId: string }) => [item.organisationId, item.workspaceId, item.role])).toEqual(beforeMe.data.memberships.map((item: { role: string; organisationId: string; workspaceId: string }) => [item.organisationId, item.workspaceId, item.role]));
+    expect(afterSessions.data.data.map((item: { sessionId: string }) => item.sessionId).sort()).toEqual(beforeSessions.data.data.map((item: { sessionId: string }) => item.sessionId).sort());
+
+    const applied = await httpJson(`/api/v1/admin/members/${targetId}/scope-assignments/${created.data.data.id}/apply`, { currentPassword: "Valid-Test-Password-42!", otp: totpCode(ownerSecret), role: "accountant" }, ownerSession.cookies, true, ownerHeaders);
+    expect(applied.status, JSON.stringify({ data: applied.data, server: apiOutput })).toBe(200);
+    const memberships = await pool!.query<{ workspace_id: string; role: string; branch_ids: string[] }>("SELECT workspace_id,role,branch_ids FROM memberships WHERE user_id=$1 AND organisation_id=$2 ORDER BY workspace_id", [targetId, tenant.organisationId]);
+    expect(memberships.rows).toEqual(expect.arrayContaining([
+      { workspace_id: tenant.workspaceId, role: "accountant", branch_ids: [branchA] },
+      { workspace_id: otherWorkspace, role: "accountant", branch_ids: [otherBranch] },
+      { workspace_id: untouchedWorkspace, role: "manager", branch_ids: [untouchedBranch] },
+    ]));
+
+    const record = async (branchId: string | null, key: string, name: string) => (await pool!.query<{ id: string }>("INSERT INTO business_records(organisation_id,workspace_id,branch_id,module,entity,record_key,data,created_by,updated_by) VALUES($1,$2,$3,'books','party',$4,$5::jsonb,$6,$6) RETURNING id::text", [tenant.organisationId, tenant.workspaceId, branchId, key, JSON.stringify({ type: "Vendor", name }), targetId])).rows[0]!.id;
+    const allowedRecord = await record(branchA, "id012-allowed", "Allowed branch record");
+    const deniedRecord = await record(branchB, "id012-denied", "Denied branch record");
+    const branchlessRecord = await record(null, "id012-branchless", "Branchless record");
+    const { session: memberSession } = await loginWithRequiredMfa("id012-target@example.test", "Member-Test-Password-42!");
+    const memberHeaders = { "x-organisation-id": tenant.organisationId, "x-workspace-id": tenant.workspaceId };
+    const outOfScopeBranch = await httpJson("/api/v1/records?module=books", undefined, memberSession.cookies, true, { ...memberHeaders, "x-branch-id": branchB });
+    expect(outOfScopeBranch.status).toBe(403);
+    expect(outOfScopeBranch.data.error.code).toBe("FORBIDDEN_BRANCH");
+    const list = await httpJson("/api/v1/records?module=books&entity=party", undefined, memberSession.cookies, true, memberHeaders);
+    expect(list.status, JSON.stringify(list.data)).toBe(200);
+    expect(list.data.data.map((item: { id: string }) => item.id)).toEqual(expect.arrayContaining([allowedRecord, branchlessRecord]));
+    expect(list.data.data.map((item: { id: string }) => item.id)).not.toContain(deniedRecord);
+    const exportResult = await httpJson("/api/v1/records/export?module=books&entity=party", undefined, memberSession.cookies, true, memberHeaders);
+    expect(exportResult.status).toBe(200);
+    expect(exportResult.data.raw).toContain(allowedRecord);
+    expect(exportResult.data.raw).toContain(branchlessRecord);
+    expect(exportResult.data.raw).not.toContain(deniedRecord);
+    const updateDenied = await httpJson(`/api/v1/records/${deniedRecord}`, { data: { type: "Vendor", name: "Tampered" }, expectedVersion: 1 }, memberSession.cookies, true, memberHeaders, "PATCH");
+    expect(updateDenied.status).toBe(404);
+    const createDenied = await httpJson("/api/v1/records", { module: "books", entity: "party", branchId: branchB, data: {} }, memberSession.cookies, true, memberHeaders);
+    expect(createDenied.status).toBe(403);
+    expect(createDenied.data.error.code).toBe("FORBIDDEN_BRANCH");
+
+    const otherOrganisation = (await pool!.query<{ id: string }>("INSERT INTO organisations(name,slug) VALUES('ID-012 other tenant',$1) RETURNING id", [`id012-other-${randomUUID()}`])).rows[0]!.id;
+    const crossTenantWorkspace = (await pool!.query<{ id: string }>("INSERT INTO workspaces(organisation_id,name,slug) VALUES($1,'ID-012 cross-tenant workspace','cross-tenant') RETURNING id", [otherOrganisation])).rows[0]!.id;
+    const crossTenantBranch = (await pool!.query<{ id: string }>("INSERT INTO branches(organisation_id,workspace_id,name) VALUES($1,$2,'ID-012 cross-tenant branch') RETURNING id", [otherOrganisation, crossTenantWorkspace])).rows[0]!.id;
+    const adminId = await insertTestMember("id012-limited-admin@example.test", tenant.organisationId, tenant.workspaceId, "admin", [branchA]);
+    const client = await pool!.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT set_config('app.organisation_id',$1,true),set_config('app.workspace_id',$2,true),set_config('app.user_id',$3,true)", [tenant.organisationId, tenant.workspaceId, ownerId]);
+      const crossTenant = await client.query<{ id: string | null }>("SELECT public.soho_admin_create_scope_assignment($1,$2,'ID-012 cross-tenant rejection','',$3::jsonb,'id012-cross-tenant') AS id", [tenant.organisationId, ownerId, JSON.stringify([{ workspaceId: crossTenantWorkspace, branchIds: [crossTenantBranch] }])]);
+      expect(crossTenant.rows[0]!.id).toBeNull();
+      await client.query("SELECT set_config('app.user_id',$1,true)", [adminId]);
+      const crossWorkspace = await client.query<{ id: string | null }>("SELECT public.soho_admin_create_scope_assignment($1,$2,'ID-012 admin workspace rejection','',$3::jsonb,'id012-admin-workspace') AS id", [tenant.organisationId, adminId, JSON.stringify([{ workspaceId: otherWorkspace, branchIds: [otherBranch] }])]);
+      expect(crossWorkspace.rows[0]!.id).toBeNull();
+      const branchEscalation = await client.query<{ id: string | null }>("SELECT public.soho_admin_create_scope_assignment($1,$2,'ID-012 admin branch rejection','',$3::jsonb,'id012-admin-branch') AS id", [tenant.organisationId, adminId, JSON.stringify([{ workspaceId: tenant.workspaceId, branchIds: [branchB] }])]);
+      expect(branchEscalation.rows[0]!.id).toBeNull();
+      const adminScope = await client.query<{ id: string | null }>("SELECT public.soho_admin_create_scope_assignment($1,$2,'ID-012 admin own scope','',$3::jsonb,'id012-admin-own') AS id", [tenant.organisationId, adminId, JSON.stringify([{ workspaceId: tenant.workspaceId, branchIds: [branchA] }])]);
+      expect(adminScope.rows[0]!.id).toBeTruthy();
+      const adminPromotion = await client.query<{ allowed: boolean }>("SELECT public.soho_admin_apply_scope_assignment($1,$2,$3,$4,'admin','id012-admin-promotion') AS allowed", [tenant.organisationId, adminId, targetId, adminScope.rows[0]!.id]);
+      expect(adminPromotion.rows[0]!.allowed).toBe(false);
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
+  }, 90000);
 });

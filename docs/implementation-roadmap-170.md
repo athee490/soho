@@ -11,7 +11,7 @@ This roadmap sequences the 61-page Product & Engineering Master Specification (v
 - Close one task at a time only after code, migration, authorization, tests, docs and required evidence are present. Cross-task dependencies may be prepared, but do not mark dependent work closed early.
 - Baseline preview uses explicitly synthetic demo data. It is not the production deployment.
 
-**Current progress:** **Stage 2/8, 11/32 Stage 2 tasks, 11/170 tasks overall.** `ID-001` through `ID-011` are complete. `ID-012`, branch/workspace permission administration, is next.
+**Current progress:** **Stage 2/8, 12/32 Stage 2 tasks, 12/170 tasks overall.** `ID-001` through `ID-012` are complete. `ID-013`, session/device security center, is next.
 
 ## Delivery stages
 
@@ -106,7 +106,7 @@ ASVS mapping, external penetration test/retest, privacy lifecycle, load/soak and
 | 2 | `ID-009` | P1 | Invitation QR lifecycle UI | **Complete** — preview shows local QR, copyable link and exact policy; lifecycle list shows status/uses/expiry/scope with pending-only resend/revoke; see evidence below |
 | 2 | `ID-010` | P0 | Database-backed RBAC and policy engine | **Complete** — migration-backed role/action policy, effective user grants, default-deny evaluator and API/search/file coverage verified; absent export/WebSocket/user-authorized worker surfaces explicitly documented |
 | 2 | `ID-011` | P0 | Record-level, field-level and data masking | **Complete** — self/team row scope, recursive field masks, search-safe sensitive values, scoped CSV export, and PostgreSQL acceptance verified; see [`2026-12-record-scope-batch-03.md`](implementation/2026-12-record-scope-batch-03.md) |
-| 2 | `ID-012` | P0 | Branch/workspace permission administration | Implementation/evidence not yet verified against acceptance criteria |
+| 2 | `ID-012` | P0 | Branch/workspace permission administration | **Complete** — reusable multi-workspace branch scopes, default-deny branch access, non-impersonating role preview, cross-branch read/write/export denial, and PostgreSQL acceptance verified; see [`2026-12-branch-workspace-scope-batch-04.md`](implementation/2026-12-branch-workspace-scope-batch-04.md) |
 | 2 | `ID-013` | P1 | Session/device security center | Implementation/evidence not yet verified against acceptance criteria |
 | 2 | `ID-014` | P0 | Audit security events | Implementation/evidence not yet verified against acceptance criteria |
 | 2 | `ID-021` | P0 | Local-only authentication provider | Implementation/evidence not yet verified against acceptance criteria |
@@ -264,7 +264,7 @@ ASVS mapping, external penetration test/retest, privacy lifecycle, load/soak and
 
 ## Current first item
 
-`ID-012` is next: branch/workspace permission administration. `ID-011` passed its row-scope, field-mask, search, export, and PostgreSQL acceptance checks. Its evidence record documents that server-side aggregate endpoints do not yet exist and that the visible preview/export controls remain synthetic demo state.
+`ID-013` is next: session/device security center. `ID-012` passed reusable multi-workspace assignment, role preview without session mutation, default-deny cross-branch read/write/export, and PostgreSQL acceptance checks. Its evidence record documents migration 027, API/UI coverage and the synthetic preview boundary.
 
 
 ## Progress update — 2026-12-17
@@ -319,3 +319,7 @@ ASVS mapping, external penetration test/retest, privacy lifecycle, load/soak and
 **Stage 2/8 checkpoint after ID-010:** `ID-010` was complete at **10/32 Stage 2 tasks and 10/170 tasks overall**. Migration 023 adds database role/permission tables, role assignments, user allow/deny grants and the effective-permission resolver; tenant auth loads those permissions for the selected tenant/workspace/branch. Runtime API authorization is routed through the shared policy evaluator. Role/action/resource unit coverage checks all **624** combinations for eight roles and thirteen resources across six actions. PostgreSQL/API acceptance verifies seeded-role parity, allow/deny precedence, branch-scoped grants, module discovery, search filtering and file-route denial.
 
 **Verification at that checkpoint:** `pnpm -r test` passed **74 tests across 15 files** (64 API, 7 contracts, 3 web); `pnpm -r typecheck` and `VITE_AUTH_MODE=server pnpm build` passed. Migrations 001–023 were applied on the isolated PostgreSQL acceptance database. Repository inventory found no export endpoint, WebSocket gateway, or user-authorized worker path; none was claimed tested, and later tasks must use the shared policy service when adding these surfaces. The visible preview remains synthetic; no VPS or production deployment is claimed. **Next item at that checkpoint:** `ID-011`, record-level, field-level and data masking.
+
+**Stage 2/8 progress:** `ID-012` is complete: **12/32 Stage 2 tasks and 12/170 tasks overall**. Migration 027 materializes existing broad admin/super-admin branch access into explicit active-branch allowlists and changes empty branch lists to no branch-specific access. Reusable scope presets span one or more workspaces; role selection stays separate, and applying a preset leaves unlisted memberships unchanged. The API enforces branch membership across record reads, writes and exports. Administrators can preview role permissions without changing identity or session state.
+
+**Verification:** `pnpm test` passes **71 tests across 14 files**, including the ID-012 PostgreSQL acceptance test. `pnpm typecheck` and `VITE_AUTH_MODE=server pnpm build` pass. Migration 027 is recorded in the isolated PostgreSQL acceptance database with a matching SHA-256 checksum. `git diff --check` passes. Local and forwarded preview endpoints return HTTP 200; the preview remains synthetic, and no production or VPS deployment is claimed. **Next item:** `ID-013`, session/device security center.

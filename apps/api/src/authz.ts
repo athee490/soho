@@ -25,7 +25,7 @@ export function hasPermission(permissions: readonly string[], required: string):
 export function membershipMatchesScope(membership: AuthMembership, scope: RequestedScope): boolean {
   if (!membership.active || !scope.organisationId || !scope.workspaceId) return false;
   if (membership.organisationId !== scope.organisationId || membership.workspaceId !== scope.workspaceId) return false;
-  if (scope.branchId && membership.branchIds.length > 0 && !membership.branchIds.includes(scope.branchId)) return false;
+  if (scope.branchId && !membership.branchIds.includes(scope.branchId)) return false;
   return true;
 }
 
@@ -60,7 +60,7 @@ export function evaluatePolicy(permission: string, context: PolicyContext): bool
   if (!resource || !action || extra.length > 0) return false;
   if (context.resourceType && context.resourceType !== resource) return false;
   if (context.organisationId !== context.resourceOrganisationId || context.workspaceId !== context.resourceWorkspaceId) return false;
-  if (context.resourceBranchId && context.allowedBranchIds?.length && !context.allowedBranchIds.includes(context.resourceBranchId)) return false;
+  if (context.resourceBranchId && context.allowedBranchIds && !context.allowedBranchIds.includes(context.resourceBranchId)) return false;
   if (context.ownerId && context.ownerId !== context.subjectId) {
     const inTeam = context.teamMemberIds?.includes(context.subjectId) ?? false;
     if (!inTeam && !hasPermission(context.permissions, `${permission}:all`)) return false;

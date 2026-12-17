@@ -12,6 +12,8 @@ export type WorkspaceScope = { id: string; name: string; branches: { id: string;
 export type MemberInvitation = { id: string; email: string | null; role: RoleKey; branchIds: string[]; expiresAt: string; uses: number; maxUses: number; revokedAt: string | null; createdAt: string; status: "revoked" | "claimed" | "expired" | "pending" };
 export type Reauthentication = { currentPassword: string; otp?: string };
 export type InvitationIssue = { data: { id: string; email: string | null; role: RoleKey; branchIds: string[]; expiresAt: string; token: string; claimPath: string; shortUrl: string }; warning: string };
+export type ScopeAssignment = { id: string; name: string; description: string; assignments: { workspaceId: string; workspaceName: string; branchIds: string[] }[]; active: boolean };
+export type RoleAccessPreview = { role: RoleKey; workspaceId: string; branchId: string | null; permissions: string[]; modules: string[]; previewOnly: true; sessionChanged: false };
 const baseUrl = import.meta.env.VITE_API_BASE_URL ?? "";
 
 function cookieValue(name: string): string | undefined {
@@ -82,6 +84,11 @@ export const apiClient = {
   listMembers: (q: string, scope: ApiScope) => request<{ data: MemberSummary[] }>(`/api/v1/admin/members?q=${encodeURIComponent(q)}&limit=200`, {}, scope),
   getMember: (userId: string, scope: ApiScope) => request<{ data: MemberDetail }>(`/api/v1/admin/members/${encodeURIComponent(userId)}`, {}, scope),
   listMemberScopes: (scope: ApiScope) => request<{ data: WorkspaceScope[] }>("/api/v1/admin/member-scopes", {}, scope),
+  listScopeAssignments: (scope: ApiScope) => request<{ data: ScopeAssignment[] }>("/api/v1/admin/scope-assignments", {}, scope),
+  createScopeAssignment: (input: Reauthentication & { name: string; description: string; assignments: { workspaceId: string; branchIds: string[] }[] }, scope: ApiScope) => request<{ data: ScopeAssignment }>("/api/v1/admin/scope-assignments", { method: "POST", body: JSON.stringify(input) }, scope),
+  deleteScopeAssignment: (id: string, input: Reauthentication, scope: ApiScope) => request<{ success: true }>(`/api/v1/admin/scope-assignments/${encodeURIComponent(id)}`, { method: "DELETE", body: JSON.stringify(input) }, scope),
+  applyScopeAssignment: (userId: string, id: string, input: Reauthentication & { role: Exclude<RoleKey, "super_admin"> }, scope: ApiScope) => request<{ success: true; updatedWorkspaces: string[] }>(`/api/v1/admin/members/${encodeURIComponent(userId)}/scope-assignments/${encodeURIComponent(id)}/apply`, { method: "POST", body: JSON.stringify(input) }, scope),
+  previewRoleAccess: (input: { role: RoleKey; workspaceId: string; branchId?: string }, scope: ApiScope) => request<{ data: RoleAccessPreview }>("/api/v1/admin/access/preview", { method: "POST", body: JSON.stringify(input) }, scope),
   listInvitations: (scope: ApiScope) => request<{ data: MemberInvitation[] }>("/api/v1/admin/invitations", {}, scope),
   createInvitation: (input: Reauthentication & { email?: string; role: Exclude<RoleKey, "super_admin">; branchIds: string[]; expiresInHours: number }, scope: ApiScope) => request<InvitationIssue>("/api/v1/invitations", { method: "POST", body: JSON.stringify(input) }, scope),
   resendInvitation: (id: string, input: Reauthentication & { expiresInHours: number }, scope: ApiScope) => request<{ data: { id: string; token: string; claimPath: string; shortUrl: string; expiresAt: string }; warning: string }>(`/api/v1/admin/invitations/${encodeURIComponent(id)}/resend`, { method: "POST", body: JSON.stringify(input) }, scope),

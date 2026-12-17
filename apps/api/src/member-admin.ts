@@ -38,6 +38,76 @@ export function registerMemberAdminRoutes(app: Express): void {
     } catch (error) { next(error); }
   });
 
+  app.get("/api/v1/admin/scope-assignments", authenticate, requireTenant, async (request, response, next) => {
+    try {
+      const tenant = request.tenant!; assertMemberAdmin(tenant.membership, tenant.scope);
+      const rows = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query<{ id: string; name: string; description: string; assignments: unknown; active: boolean }>("SELECT * FROM public.soho_admin_list_scope_assignments($1,$2)", [tenant.scope.organisationId, tenant.scope.workspaceId])).rows);
+      response.json({ data: rows.map(scopeAssignmentSummary) });
+    } catch (error) { next(error); }
+  });
+
+  app.post("/api/v1/admin/scope-assignments", authenticate, requireTenant, actionLimiter, async (request, response, next) => {
+    try {
+      const tenant = request.tenant!; assertMemberAdmin(tenant.membership, tenant.scope); assertTenantPermission(tenant.membership, tenant.scope, "settings:manage-organisation");
+      const input = z.object({ ...reauthFields, name: z.string().trim().min(2).max(100), description: z.string().trim().max(500).default(""), assignments: z.array(z.object({ workspaceId: z.string().uuid(), branchIds: z.array(z.string().uuid()).max(50) }).strict()).min(1).max(50) }).parse(request.body);
+      const workspaceIds = input.assignments.map(item => item.workspaceId);
+      if (new Set(workspaceIds).size !== workspaceIds.length) throw Object.assign(new Error("A workspace can appear only once in a scope assignment."), { statusCode: 400, code: "DUPLICATE_SCOPE_WORKSPACE" });
+      const user = requireAuth(request); await reauthenticate(user, input.currentPassword, input.otp);
+      let id: string | undefined;
+      try {
+        id = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query<{ id: string | null }>("SELECT public.soho_admin_create_scope_assignment($1,$2,$3,$4,$5::jsonb,$6) AS id", [tenant.scope.organisationId, user.userId, input.name, input.description, JSON.stringify(input.assignments), request.requestId ?? null])).rows[0]?.id ?? undefined);
+      } catch (error) {
+        if ((error as { code?: string }).code === "23505") throw Object.assign(new Error("A scope assignment with this name already exists."), { statusCode: 409, code: "DUPLICATE_SCOPE_ASSIGNMENT" });
+        throw error;
+      }
+      if (!id) throw Object.assign(new Error("Scope assignment targets are outside the caller's workspace or branch scope."), { statusCode: 403, code: "SCOPE_ASSIGNMENT_DENIED" });
+      const rows = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query<{ id: string; name: string; description: string; assignments: unknown; active: boolean }>("SELECT * FROM public.soho_admin_list_scope_assignments($1,$2)", [tenant.scope.organisationId, tenant.scope.workspaceId])).rows);
+      const created = rows.map(scopeAssignmentSummary).find(item => item.id === id);
+      if (!created) throw new Error("The created scope assignment could not be reloaded.");
+      response.status(201).json({ data: created });
+    } catch (error) { next(error); }
+  });
+
+  app.delete("/api/v1/admin/scope-assignments/:id", authenticate, requireTenant, actionLimiter, async (request, response, next) => {
+    try {
+      const tenant = request.tenant!; assertMemberAdmin(tenant.membership, tenant.scope); assertTenantPermission(tenant.membership, tenant.scope, "settings:manage-organisation");
+      const id = z.string().uuid().parse(request.params.id); const input = z.object(reauthFields).parse(request.body); const user = requireAuth(request); await reauthenticate(user, input.currentPassword, input.otp);
+      const removed = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query<{ soho_admin_delete_scope_assignment: boolean }>("SELECT public.soho_admin_delete_scope_assignment($1,$2,$3,$4)", [tenant.scope.organisationId, user.userId, id, request.requestId ?? null])).rows[0]?.soho_admin_delete_scope_assignment);
+      if (!removed) throw Object.assign(new Error("Scope assignment was not found or is outside your workspace."), { statusCode: 404, code: "SCOPE_ASSIGNMENT_NOT_FOUND" });
+      response.json({ success: true });
+    } catch (error) { next(error); }
+  });
+
+  app.post("/api/v1/admin/members/:userId/scope-assignments/:id/apply", authenticate, requireTenant, actionLimiter, async (request, response, next) => {
+    try {
+      const tenant = request.tenant!; assertMemberAdmin(tenant.membership, tenant.scope); assertTenantPermission(tenant.membership, tenant.scope, "settings:manage-organisation");
+      const userId = z.string().uuid().parse(request.params.userId); const id = z.string().uuid().parse(request.params.id);
+      const input = z.object({ ...reauthFields, role: roleSchema }).parse(request.body); const user = requireAuth(request); await reauthenticate(user, input.currentPassword, input.otp);
+      const result = await withTenant(tenant.membership, tenant.scope, async ({ client }) => {
+        const listed = await client.query<{ id: string; assignments: unknown }>("SELECT * FROM public.soho_admin_list_scope_assignments($1,$2)", [tenant.scope.organisationId, tenant.scope.workspaceId]);
+        const selected = listed.rows.find(row => row.id === id);
+        if (!selected) return undefined;
+        const applied = (await client.query<{ soho_admin_apply_scope_assignment: boolean }>("SELECT public.soho_admin_apply_scope_assignment($1,$2,$3,$4,$5,$6)", [tenant.scope.organisationId, user.userId, userId, id, input.role, request.requestId ?? null])).rows[0]?.soho_admin_apply_scope_assignment;
+        return applied ? selected.assignments : undefined;
+      });
+      if (!result || !Array.isArray(result)) throw Object.assign(new Error("Scope assignment could not be applied to this member."), { statusCode: 403, code: "SCOPE_ASSIGNMENT_APPLY_DENIED" });
+      response.json({ success: true, updatedWorkspaces: result.map((item: { workspaceId?: string }) => item.workspaceId).filter((workspaceId): workspaceId is string => Boolean(workspaceId)) });
+    } catch (error) { next(error); }
+  });
+
+  app.post("/api/v1/admin/access/preview", authenticate, requireTenant, async (request, response, next) => {
+    try {
+      const tenant = request.tenant!; assertMemberAdmin(tenant.membership, tenant.scope);
+      const input = z.object({ role: z.enum(["super_admin","admin","manager","accountant","sales","employee","support_agent","viewer"]), workspaceId: z.string().uuid(), branchId: z.string().uuid().optional() }).strict().parse(request.body);
+      if (tenant.membership.role === "admin" && (input.workspaceId !== tenant.scope.workspaceId || (input.branchId && !tenant.membership.branchIds.includes(input.branchId)))) throw Object.assign(new Error("Preview scope must remain within your assigned workspace and branches."), { statusCode: 403, code: "PREVIEW_SCOPE_DENIED" });
+      const available = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query<{ workspace_id: string; branch_id: string | null }>("SELECT * FROM public.soho_admin_org_structure($1)", [tenant.scope.organisationId])).rows);
+      if (!available.some(item => item.workspace_id === input.workspaceId) || (input.branchId && !available.some(item => item.workspace_id === input.workspaceId && item.branch_id === input.branchId))) throw Object.assign(new Error("Preview scope is not available to this administrator."), { statusCode: 403, code: "PREVIEW_SCOPE_DENIED" });
+      const permissions = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query<{ permissions: string[] }>("SELECT public.soho_admin_preview_role($1,$2,$3,$4,$5) AS permissions", [tenant.scope.organisationId, tenant.membership.userId, input.workspaceId, input.branchId ?? null, input.role])).rows[0]?.permissions ?? []);
+      response.setHeader("Cache-Control", "no-store, private");
+      response.json({ data: { role: input.role, workspaceId: input.workspaceId, branchId: input.branchId ?? null, permissions, modules: [...new Set(permissions.map(permission => permission.split(":")[0]).filter(Boolean))].sort(), previewOnly: true, sessionChanged: false } });
+    } catch (error) { next(error); }
+  });
+
   app.get("/api/v1/admin/members/:userId", authenticate, requireTenant, async (request, response, next) => {
     try {
       const tenant = request.tenant!; assertMemberAdmin(tenant.membership, tenant.scope);
@@ -124,7 +194,7 @@ export function registerMemberAdminRoutes(app: Express): void {
       const tenant = request.tenant!; assertMemberAdmin(tenant.membership, tenant.scope);
       const userId = z.string().uuid().parse(request.params.userId);
       const input = z.object({ ...reauthFields, workspaceId: z.string().uuid(), role: roleSchema, branchIds: z.array(z.string().uuid()).max(50).default([]) }).parse(request.body);
-      if (!hasPermission(tenant.membership.permissions, "settings:manage-organisation") && input.workspaceId !== tenant.scope.workspaceId) throw Object.assign(new Error("Only the organisation owner can assign access in another workspace."), { statusCode: 403, code: "FORBIDDEN_WORKSPACE" });
+      if (tenant.membership.role !== "super_admin" && input.workspaceId !== tenant.scope.workspaceId) throw Object.assign(new Error("Only the organisation owner can assign access in another workspace."), { statusCode: 403, code: "FORBIDDEN_WORKSPACE" });
       const user = requireAuth(request); await reauthenticate(user, input.currentPassword, input.otp);
       const assigned = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query<{ soho_admin_assign_workspace: boolean }>("SELECT public.soho_admin_assign_workspace($1,$2,$3,$4,$5,$6::uuid[],$7)", [tenant.scope.organisationId, input.workspaceId, user.userId, userId, input.role, input.branchIds, request.requestId ?? null])).rows[0]?.soho_admin_assign_workspace);
       if (!assigned) throw Object.assign(new Error("Workspace assignment or branch scope was not permitted."), { statusCode: 403, code: "WORKSPACE_ASSIGNMENT_DENIED" });
@@ -161,14 +231,22 @@ function memberSummary(row: MemberRow) {
   return { userId: row.user_id, email: row.email, name: row.name, role: row.role, branchIds: row.branch_ids, active: row.active, lastLogin: row.last_login, activeSessions: Number(row.active_sessions ?? 0) };
 }
 
+function scopeAssignmentSummary(row: { id: string; name: string; description: string; assignments: unknown; active: boolean }) {
+  const assignments = Array.isArray(row.assignments) ? row.assignments.map(value => {
+    const item = value as { workspaceId?: unknown; workspaceName?: unknown; branchIds?: unknown };
+    return { workspaceId: String(item.workspaceId ?? ""), workspaceName: String(item.workspaceName ?? ""), branchIds: Array.isArray(item.branchIds) ? item.branchIds.map(String) : [] };
+  }) : [];
+  return { id: row.id, name: row.name, description: row.description, assignments, active: row.active };
+}
+
 function assertMemberAdmin(membership: NonNullable<Request["tenant"]>["membership"], scope: NonNullable<Request["tenant"]>["scope"]): void {
   assertTenantPermission(membership, scope, "settings:manage-members");
 }
 
 function assertAssignableBranches(tenant: NonNullable<Request["tenant"]>, branchIds: string[]): void {
-  if (hasPermission(tenant.membership.permissions, "settings:manage-organisation")) return;
+  if (tenant.membership.role === "super_admin") return;
   const allowed = tenant.membership.branchIds;
-  if (allowed.length && (!branchIds.length || branchIds.some(id => !allowed.includes(id)))) throw Object.assign(new Error("Assigned branches must remain within your branch scope; an empty list would grant all branches."), { statusCode: 403, code: "FORBIDDEN_BRANCH" });
+  if (branchIds.some(id => !allowed.includes(id))) throw Object.assign(new Error("Assigned branches must remain within your branch scope."), { statusCode: 403, code: "FORBIDDEN_BRANCH" });
 }
 
 function invitationShortUrl(request: Request, token: string, organisationId: string): string {

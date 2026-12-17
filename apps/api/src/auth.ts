@@ -108,11 +108,11 @@ export async function requireTenant(request: Request, response: Response, next: 
     if (!membership) throw Object.assign(new Error("Active organisation membership was not found."), { statusCode: 403, code: "FORBIDDEN_SCOPE" });
     if (isMfaRequiredRole(membership.role) && !request.auth.mfaEnabled) throw Object.assign(new Error("Set up an authenticator and save your offline MFA recovery codes before accessing this privileged workspace."), { statusCode: 403, code: "MFA_ENROLLMENT_REQUIRED" });
     const scope = { organisationId, workspaceId, ...(branchId ? { branchId } : {}) };
-    assertScope(membership, scope);
-    if (branchId && membership.branchIds.length > 0 && !membership.branchIds.includes(branchId)) {
+    if (branchId && !membership.branchIds.includes(branchId)) {
       response.status(403).json({ error: { code: "FORBIDDEN_BRANCH", message: "Branch access denied.", requestId: request.requestId } });
       return;
     }
+    assertScope(membership, scope);
     membership = { ...membership, permissions: await loadEffectivePermissions(request.auth.userId, organisationId, workspaceId, branchId) };
     request.tenant = { membership, scope };
     next();

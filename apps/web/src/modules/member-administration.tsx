@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
-import { apiClient, type ApiScope, type MemberDetail, type MemberInvitation, type MemberSummary, type WorkspaceScope } from "../api-client";
+import { apiClient, type ApiScope, type MemberDetail, type MemberInvitation, type MemberSummary, type RoleAccessPreview, type ScopeAssignment, type WorkspaceScope } from "../api-client";
 
 const roles = ["admin", "manager", "accountant", "sales", "employee", "support_agent", "viewer"] as const;
 type AssignableRole = typeof roles[number];
@@ -13,6 +13,7 @@ const gridStyle = { display: "grid", gridTemplateColumns: "repeat(auto-fit, minm
 export function MemberAdministration({ scope, serverMode }: { scope: ApiScope | undefined; serverMode: boolean }) {
   const [members, setMembers] = useState<MemberSummary[]>([]);
   const [workspaces, setWorkspaces] = useState<WorkspaceScope[]>([]);
+  const [scopeAssignments, setScopeAssignments] = useState<ScopeAssignment[]>([]);
   const [invitations, setInvitations] = useState<MemberInvitation[]>([]);
   const [viewerRole, setViewerRole] = useState<string>("");
   const [viewerBranches, setViewerBranches] = useState<string[]>([]);
@@ -31,6 +32,16 @@ export function MemberAdministration({ scope, serverMode }: { scope: ApiScope | 
   const [inviteRole, setInviteRole] = useState<AssignableRole>("employee");
   const [inviteBranches, setInviteBranches] = useState<string[]>([]);
   const [inviteExpiry, setInviteExpiry] = useState(72);
+  const [scopeName, setScopeName] = useState("");
+  const [scopeDescription, setScopeDescription] = useState("");
+  const [scopeWorkspaceIds, setScopeWorkspaceIds] = useState<string[]>([]);
+  const [scopeBranches, setScopeBranches] = useState<Record<string, string[]>>({});
+  const [selectedScopeId, setSelectedScopeId] = useState("");
+  const [scopeApplyRole, setScopeApplyRole] = useState<AssignableRole>("employee");
+  const [previewRole, setPreviewRole] = useState<string>("viewer");
+  const [previewWorkspaceId, setPreviewWorkspaceId] = useState("");
+  const [previewBranchId, setPreviewBranchId] = useState("");
+  const [rolePreview, setRolePreview] = useState<RoleAccessPreview | null>(null);
   const [tokenNotice, setTokenNotice] = useState<TokenNotice | null>(null);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -40,10 +51,11 @@ export function MemberAdministration({ scope, serverMode }: { scope: ApiScope | 
   const workspace = workspaces.find(item => item.id === scope?.workspaceId);
   const assignmentWorkspace = workspaces.find(item => item.id === assignWorkspaceId);
   const selectedMembership = detail?.memberships.find(item => item.workspaceId === scope?.workspaceId);
-  const branchRestricted = viewerRole === "admin" && viewerBranches.length > 0;
+  const branchRestricted = viewerRole === "admin";
+  const canManageScopes = viewerRole === "super_admin" || viewerRole === "admin";
   const allowedBranches = (branches: { id: string; name: string }[]) => branchRestricted ? branches.filter(branch => viewerBranches.includes(branch.id)) : branches;
-  const effectiveBranches = (ids: string[]) => branchRestricted ? ids.length ? ids.filter(id => viewerBranches.includes(id)) : viewerBranches : ids;
-  const branchLabel = branchRestricted ? "Choose branches within your assigned scope" : "Allowed branches (leave all unchecked for all branches)";
+  const effectiveBranches = (ids: string[]) => branchRestricted ? ids.filter(id => viewerBranches.includes(id)) : ids;
+  const branchLabel = branchRestricted ? "Choose branches within your assigned scope; no selection means no branch access" : "Choose branches; no selection means no branch access";
   const authInput = () => {
     if (!currentPassword.trim()) throw new Error("Enter your current password to reauthenticate before this action.");
     return { currentPassword, ...(otp.trim() ? { otp: otp.trim() } : {}) };
@@ -52,16 +64,17 @@ export function MemberAdministration({ scope, serverMode }: { scope: ApiScope | 
   useEffect(() => {
     setTokenNotice(null);
     if (!serverMode || !scope) return;
+    setPreviewWorkspaceId(scope.workspaceId); setPreviewBranchId(""); setRolePreview(null);
     let cancelled = false;
     setLoading(true); setError("");
-    Promise.all([apiClient.listMembers("", scope), apiClient.listMemberScopes(scope), apiClient.listInvitations(scope), apiClient.me()])
-      .then(([memberResult, scopeResult, invitationResult, session]) => {
+    Promise.all([apiClient.listMembers("", scope), apiClient.listMemberScopes(scope), apiClient.listInvitations(scope), apiClient.listScopeAssignments(scope), apiClient.me()])
+      .then(([memberResult, scopeResult, invitationResult, assignmentResult, session]) => {
         if (cancelled) return;
-        setMembers(memberResult.data); setWorkspaces(scopeResult.data); setInvitations(invitationResult.data);
+        setMembers(memberResult.data); setWorkspaces(scopeResult.data); setInvitations(invitationResult.data); setScopeAssignments(assignmentResult.data);
         const currentMembership = session.memberships.find(item => item.organisationId === scope.organisationId && item.workspaceId === scope.workspaceId);
         setViewerRole(currentMembership?.role ?? ""); setViewerBranches(currentMembership?.branchIds ?? []);
         setAssignWorkspaceId(current => current || scope.workspaceId);
-        if (currentMembership?.role === "admin" && currentMembership.branchIds.length) setInviteBranches(currentMembership.branchIds);
+        if (currentMembership?.role === "admin") setInviteBranches(currentMembership.branchIds);
       })
       .catch(reason => { if (!cancelled) setError(reason instanceof Error ? reason.message : "Member administration could not be loaded."); })
       .finally(() => { if (!cancelled) setLoading(false); });
@@ -70,8 +83,8 @@ export function MemberAdministration({ scope, serverMode }: { scope: ApiScope | 
 
   async function reload() {
     if (!scope) return;
-    const [memberResult, invitationResult] = await Promise.all([apiClient.listMembers(query, scope), apiClient.listInvitations(scope)]);
-    setMembers(memberResult.data); setInvitations(invitationResult.data);
+    const [memberResult, invitationResult, assignmentResult] = await Promise.all([apiClient.listMembers(query, scope), apiClient.listInvitations(scope), apiClient.listScopeAssignments(scope)]);
+    setMembers(memberResult.data); setInvitations(invitationResult.data); setScopeAssignments(assignmentResult.data);
     if (selectedId) {
       try { const result = await apiClient.getMember(selectedId, scope); setDetail(result.data); }
       catch { setDetail(null); setSelectedId(""); }
@@ -84,7 +97,7 @@ export function MemberAdministration({ scope, serverMode }: { scope: ApiScope | 
     try {
       const result = await apiClient.getMember(userId, scope); setDetail(result.data);
       const membership = result.data.memberships.find(item => item.workspaceId === scope.workspaceId);
-      if (membership) { setMemberRole((roles as readonly string[]).includes(membership.role) ? membership.role as AssignableRole : "employee"); setMemberBranches(branchRestricted && membership.branchIds.length === 0 ? viewerBranches : membership.branchIds); }
+      if (membership) { setMemberRole((roles as readonly string[]).includes(membership.role) ? membership.role as AssignableRole : "employee"); setMemberBranches(membership.branchIds); }
       setAssignBranches([]);
     } catch (reason) { setError(reason instanceof Error ? reason.message : "Member details could not be loaded."); }
   }
@@ -104,6 +117,44 @@ export function MemberAdministration({ scope, serverMode }: { scope: ApiScope | 
       await reload(); setMessage("One-use invitation QR/link created. Share it privately; no email was sent.");
     } catch (reason) { setError(reason instanceof Error ? reason.message : "Invitation could not be created."); }
     finally { setBusy(false); }
+  }
+
+  async function createScopeAssignment() {
+    if (!scope) return;
+    setBusy(true); setError(""); setMessage("");
+    try {
+      if (!scopeWorkspaceIds.length) throw new Error("Select at least one workspace for this reusable scope.");
+      const assignments = scopeWorkspaceIds.map(workspaceId => ({ workspaceId, branchIds: scopeBranches[workspaceId] ?? [] }));
+      const result = await apiClient.createScopeAssignment({ ...authInput(), name: scopeName.trim(), description: scopeDescription.trim(), assignments }, scope);
+      setScopeAssignments(current => [...current.filter(item => item.id !== result.data.id), result.data].sort((a, b) => a.name.localeCompare(b.name)));
+      setSelectedScopeId(result.data.id); setScopeName(""); setScopeDescription(""); setScopeWorkspaceIds([]); setScopeBranches({});
+      setMessage("Reusable scope assignment saved. Its role remains a separate choice when applied.");
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Scope assignment could not be saved."); }
+    finally { setBusy(false); }
+  }
+
+  async function previewAccess() {
+    if (!scope || !previewWorkspaceId) return;
+    setBusy(true); setError(""); setMessage(""); setRolePreview(null);
+    try {
+      const result = await apiClient.previewRoleAccess({ role: previewRole as "super_admin" | AssignableRole, workspaceId: previewWorkspaceId, ...(previewBranchId ? { branchId: previewBranchId } : {}) }, scope);
+      setRolePreview(result.data);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Role preview failed."); }
+    finally { setBusy(false); }
+  }
+
+  async function applySavedScope() {
+    if (!scope || !detail || !selectedScopeId) return;
+    await runAction(async auth => apiClient.applyScopeAssignment(detail.userId, selectedScopeId, { ...auth, role: scopeApplyRole }, scope), "Reusable scope applied to its listed workspaces; other memberships were left unchanged.");
+  }
+
+  async function deactivateScope(id: string) {
+    if (!scope) return;
+    await runAction(async auth => {
+      await apiClient.deleteScopeAssignment(id, auth, scope);
+      setScopeAssignments(current => current.map(item => item.id === id ? { ...item, active: false } : item));
+      if (selectedScopeId === id) setSelectedScopeId("");
+    }, "Reusable scope assignment deactivated.");
   }
 
   async function resendInvitation(item: MemberInvitation) {
@@ -144,6 +195,45 @@ export function MemberAdministration({ scope, serverMode }: { scope: ApiScope | 
     {error && <p role="alert" style={{ ...panelStyle, color: "#9b1c1c", borderColor: "#e6b3b3" }}>{error}</p>}
     {message && <p role="status" style={{ ...panelStyle, color: "#205b38" }}>{message}</p>}
     {tokenNotice && <InvitationTokenPreview notice={tokenNotice} workspaceName={workspace?.name ?? "Current workspace"} branches={workspace?.branches ?? []} onCopy={() => void copyInvitationLink()} onDismiss={() => setTokenNotice(null)} />}
+    {canManageScopes && <>
+      <div style={panelStyle}>
+        <h3 style={{ marginTop: 0 }}>Reusable workspace and branch scopes</h3>
+        <p>Save a named scope across one or more workspaces. Roles are selected separately when a scope is applied. Applying a scope updates only its listed workspaces; other memberships remain unchanged. An empty branch selection grants no branch-specific access.</p>
+        <div style={gridStyle}>
+          <label>Scope name<input style={inputStyle} value={scopeName} onChange={event => setScopeName(event.target.value)} maxLength={100} /></label>
+          <label>Description<input style={inputStyle} value={scopeDescription} onChange={event => setScopeDescription(event.target.value)} maxLength={500} /></label>
+        </div>
+        {workspaces.map(item => <div key={item.id} style={{ borderTop: "1px solid #e0e6ee", paddingTop: 10, marginTop: 12 }}>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" checked={scopeWorkspaceIds.includes(item.id)} onChange={event => setScopeWorkspaceIds(current => event.target.checked ? [...current, item.id] : current.filter(id => id !== item.id))} />Include {item.name}</label>
+          {scopeWorkspaceIds.includes(item.id) && <>
+            <BranchChoices branches={allowedBranches(item.branches)} selected={scopeBranches[item.id] ?? []} onChange={ids => setScopeBranches(current => ({ ...current, [item.id]: effectiveBranches(ids) }))} label={`${item.name} branches; no selection means no branch-specific access`} />
+            {item.branches.length > 0 && <button type="button" className="button" style={{ marginTop: 8 }} onClick={() => setScopeBranches(current => ({ ...current, [item.id]: allowedBranches(item.branches).map(branch => branch.id) }))}>Select all currently available branches</button>}
+          </>}
+        </div>)}
+        <button type="button" className="button primary" style={{ marginTop: 12 }} disabled={busy || !currentPassword || !scopeName.trim() || !scopeWorkspaceIds.length} onClick={() => void createScopeAssignment()}>Save reusable scope</button>
+        {scopeAssignments.some(item => item.active) && <div style={{ marginTop: 16 }}><h4>Saved scopes</h4>{scopeAssignments.filter(item => item.active).map(item => <div key={item.id} style={{ borderTop: "1px solid #e0e6ee", padding: "10px 0" }}>
+          <strong>{item.name}</strong>{item.description ? <span> — {item.description}</span> : null}
+          <ul>{item.assignments.map(target => <li key={target.workspaceId}>{target.workspaceName}: {branchScopeLabel(target.branchIds, workspaces.find(entry => entry.id === target.workspaceId)?.branches ?? [])}</li>)}</ul>
+          <button type="button" className="button danger" disabled={busy || !currentPassword} onClick={() => { if (window.confirm(`Deactivate the reusable scope “${item.name}”? Existing member access will not change.`)) void deactivateScope(item.id); }}>Deactivate scope</button>
+        </div>)}</div>}
+      </div>
+      <div style={panelStyle}>
+        <h3 style={{ marginTop: 0 }}>View as role — preview only</h3>
+        <p>This calculates the selected role’s permissions for a workspace and optional branch. It does not change your authenticated role, session, credentials, or any member account.</p>
+        <div style={gridStyle}>
+          <label>Role<select style={inputStyle} value={previewRole} onChange={event => { setPreviewRole(event.target.value); setRolePreview(null); }}><option value="super_admin">Organisation owner</option>{roles.map(role => <option key={role} value={role}>{roleLabels[role]}</option>)}</select></label>
+          <label>Workspace<select style={inputStyle} value={previewWorkspaceId} onChange={event => { setPreviewWorkspaceId(event.target.value); setPreviewBranchId(""); setRolePreview(null); }}><option value="">Select workspace</option>{workspaces.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+          <label>Branch<select style={inputStyle} value={previewBranchId} onChange={event => { setPreviewBranchId(event.target.value); setRolePreview(null); }}><option value="">Workspace-level preview</option>{(workspaces.find(item => item.id === previewWorkspaceId)?.branches ?? []).map(branch => <option key={branch.id} value={branch.id}>{branch.name}</option>)}</select></label>
+        </div>
+        <button type="button" className="button" style={{ marginTop: 12 }} disabled={busy || !previewWorkspaceId} onClick={() => void previewAccess()}>Preview permissions</button>
+        {rolePreview && <div role="status" style={{ marginTop: 12, padding: 12, border: "1px solid #dce3ec", borderRadius: 7 }}>
+          <strong>Preview only — {roleLabels[rolePreview.role as AssignableRole] ?? "Organisation owner"} in {workspaces.find(item => item.id === rolePreview.workspaceId)?.name ?? "selected workspace"}</strong>
+          <p>Your session and credentials were not changed.</p>
+          <p>Modules: {rolePreview.modules.length ? rolePreview.modules.join(", ") : "None"}</p>
+          <details><summary>Permission keys ({rolePreview.permissions.length})</summary><ul>{rolePreview.permissions.map(permission => <li key={permission}>{permission}</li>)}</ul></details>
+        </div>}
+      </div>
+    </>}
     <div style={panelStyle}>
       <h3 style={{ marginTop: 0 }}>Find members</h3>
       <form onSubmit={event => { event.preventDefault(); setQuery(searchInput.trim()); if (scope) void apiClient.listMembers(searchInput.trim(), scope).then(result => setMembers(result.data)).catch(reason => setError(reason instanceof Error ? reason.message : "Search failed.")); }} style={{ display: "flex", gap: 8, maxWidth: 620 }}>
@@ -158,7 +248,16 @@ export function MemberAdministration({ scope, serverMode }: { scope: ApiScope | 
       <h3 style={{ marginTop: 0 }}>{detail.name} {detail.isOwner ? <span>(organisation owner)</span> : null}</h3>
       <p>{detail.email} · Account {detail.accountActive ? "active" : "inactive"} · Last login: {detail.lastLogin ? new Date(detail.lastLogin).toLocaleString() : "Never recorded"}</p>
       <h4>Workspace access</h4>
-      <ul>{detail.memberships.map(item => <li key={item.workspaceId}>{item.workspaceName}: {item.role}, {item.active ? "active" : "inactive"}; branches {item.branchIds.length ? item.branchIds.join(", ") : "all branches"}</li>)}</ul>
+      <ul>{detail.memberships.map(item => <li key={item.workspaceId}>{item.workspaceName}: {item.role}, {item.active ? "active" : "inactive"}; {branchScopeLabel(item.branchIds, workspaces.find(entry => entry.id === item.workspaceId)?.branches ?? [])}</li>)}</ul>
+      {canManageScopes && !detail.isOwner && scopeAssignments.some(item => item.active) && <div style={{ borderTop: "1px solid #e0e6ee", paddingTop: 12, marginTop: 12 }}>
+        <h4>Apply a reusable scope</h4>
+        <p>This sets the selected role and branch list in each workspace named by the scope. Other workspace memberships remain unchanged.</p>
+        <div style={gridStyle}>
+          <label>Saved scope<select style={inputStyle} value={selectedScopeId} onChange={event => setSelectedScopeId(event.target.value)}><option value="">Select scope</option>{scopeAssignments.filter(item => item.active).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+          <label>Role for listed workspaces<select style={inputStyle} value={scopeApplyRole} onChange={event => setScopeApplyRole(event.target.value as AssignableRole)}>{roles.map(role => <option key={role} value={role}>{roleLabels[role]}</option>)}</select></label>
+        </div>
+        <button type="button" className="button primary" style={{ marginTop: 10 }} disabled={busy || !currentPassword || !selectedScopeId} onClick={() => void applySavedScope()}>Apply scope to this member</button>
+      </div>}
       {selectedMembership ? <>
         <h4>Update this workspace membership</h4>
         <div style={gridStyle}><label>Role<select style={inputStyle} value={memberRole} onChange={event => setMemberRole(event.target.value as AssignableRole)}>{roles.map(role => <option key={role} value={role}>{roleLabels[role]}</option>)}</select></label></div>
@@ -217,7 +316,7 @@ export function InvitationLifecycleEntry({ item, branches, busy, onResend, onRev
 }
 
 function branchScopeLabel(ids: string[], branches: { id: string; name: string }[]) {
-  if (ids.length === 0) return "All branches";
+  if (ids.length === 0) return "No branch-specific access";
   return ids.map(id => branches.find(branch => branch.id === id)?.name ?? `Branch ${id}`).join(", ");
 }
 

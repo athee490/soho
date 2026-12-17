@@ -30,6 +30,8 @@ describe("organisation and database-backed policy enforcement", () => {
   it("asserts branch allowlists when a branch is requested", () => {
     expect(() => assertScope(membership, { organisationId: "org-1", workspaceId: "workspace-1", branchId: "branch-1" })).not.toThrow();
     expect(() => assertScope(membership, { organisationId: "org-1", workspaceId: "workspace-1", branchId: "branch-2" })).toThrow(/scope mismatch/i);
+    expect(membershipMatchesScope({ ...membership, branchIds: [] }, { organisationId: "org-1", workspaceId: "workspace-1", branchId: "branch-1" })).toBe(false);
+    expect(membershipMatchesScope({ ...membership, branchIds: [] }, { organisationId: "org-1", workspaceId: "workspace-1" })).toBe(true);
   });
 
   it("checks every role against every resource/action pair with default-deny semantics", () => {
@@ -70,6 +72,7 @@ describe("organisation and database-backed policy enforcement", () => {
     expect(evaluatePolicy("books:update", context(permissions, { resourceWorkspaceId: "workspace-2" }))).toBe(false);
     expect(evaluatePolicy("books:update", context(permissions, { resourceType: "crm" }))).toBe(false);
     expect(evaluatePolicy("books:update", context(permissions, { allowedBranchIds: ["branch-1"], resourceBranchId: "branch-2" }))).toBe(false);
+    expect(evaluatePolicy("books:update", context(permissions, { allowedBranchIds: [], resourceBranchId: "branch-1" }))).toBe(false);
     expect(evaluatePolicy("books:update", context(permissions, { ownerId: "user-2", teamMemberIds: [] }))).toBe(false);
     expect(evaluatePolicy("books:update", context(permissions, { ownerId: "user-2", teamMemberIds: ["user-1"] }))).toBe(true);
     expect(evaluatePolicy("books:update", context(permissions, { recordState: "Posted" }))).toBe(false);
