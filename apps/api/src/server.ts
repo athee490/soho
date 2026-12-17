@@ -24,7 +24,9 @@ import { encryptTotpSecret, generateTotpSecret, isMfaRequiredRole, mfaPolicyRole
 import { registerMemberAdminRoutes } from "./member-admin.js";
 import { attachRealtimeGateway } from "./realtime.js";
 import { closeAllRealtimeConnections, closeRealtimeConnectionsForUser } from "./realtime-connections.js";
+import { assertLocalAuthProvider } from "./auth-provider.js";
 
+assertLocalAuthProvider();
 const app = express();
 const port = Number(process.env.PORT ?? 8080);
 const primaryHostname = process.env.SOHO_PUBLIC_HOSTNAME ? canonicalHostname(process.env.SOHO_PUBLIC_HOSTNAME) : undefined;
@@ -39,7 +41,7 @@ const settingsSchema = z.record(z.unknown()).refine(value => Object.keys(value).
 app.disable("x-powered-by");
 app.set("trust proxy", process.env.TRUST_PROXY === "true" ? 1 : false);
 app.use((request, response, next) => { request.requestId = crypto.randomUUID(); response.setHeader("X-Request-Id", request.requestId); next(); });
-app.use(helmet({ contentSecurityPolicy: { directives: { defaultSrc: ["'self'"], styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"], fontSrc: ["'self'", "https://fonts.gstatic.com", "data:"], imgSrc: ["'self'", "data:", "blob:"], scriptSrc: ["'self'"], connectSrc: ["'self'"], objectSrc: ["'none'"], frameAncestors: ["'none'"] } }, crossOriginEmbedderPolicy: false }));
+app.use(helmet({ contentSecurityPolicy: { directives: { defaultSrc: ["'self'"], styleSrc: ["'self'", "'unsafe-inline'"], fontSrc: ["'self'", "data:"], imgSrc: ["'self'", "data:", "blob:"], scriptSrc: ["'self'"], connectSrc: ["'self'"], objectSrc: ["'none'"], frameAncestors: ["'none'"] } }, crossOriginEmbedderPolicy: false }));
 const allowedOrigins = (process.env.APP_ORIGINS ?? "http://localhost:5173,http://localhost:3000").split(",").map(value => value.trim()).filter(Boolean);
 app.use(cors({ origin: (origin, callback) => { if (!origin || allowedOrigins.includes(origin)) callback(null, true); else callback(new Error("Origin not permitted by CORS.")); }, credentials: true, methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"], allowedHeaders: ["Content-Type", "Authorization", "X-CSRF-Token", "X-Organisation-Id", "X-Workspace-Id", "X-Branch-Id", "If-Match", "X-Request-Id"] }));
 app.use(express.json({ limit: process.env.JSON_BODY_LIMIT ?? "1mb", strict: true }));

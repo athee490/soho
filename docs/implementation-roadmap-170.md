@@ -11,7 +11,7 @@ This roadmap sequences the 61-page Product & Engineering Master Specification (v
 - Close one task at a time only after code, migration, authorization, tests, docs and required evidence are present. Cross-task dependencies may be prepared, but do not mark dependent work closed early.
 - Baseline preview uses explicitly synthetic demo data. It is not the production deployment.
 
-**Current progress:** **Stage 2/8, 14/32 Stage 2 tasks, 14/170 tasks overall.** `ID-001` through `ID-014` are complete. `ID-021`, local-only authentication provider, is next.
+**Current progress:** **Stage 2/8, 15/32 Stage 2 tasks, 15/170 tasks overall.** `ID-001` through `ID-014` and `ID-021` are complete. `ID-022`, offline recovery and administrator reset, is next.
 
 ## Delivery stages
 
@@ -109,7 +109,7 @@ ASVS mapping, external penetration test/retest, privacy lifecycle, load/soak and
 | 2 | `ID-012` | P0 | Branch/workspace permission administration | **Complete** — reusable multi-workspace branch scopes, default-deny branch access, non-impersonating role preview, cross-branch read/write/export denial, and PostgreSQL acceptance verified; see [`2026-12-branch-workspace-scope-batch-04.md`](implementation/2026-12-branch-workspace-scope-batch-04.md) |
 | 2 | `ID-013` | P1 | Session/device security center | **Complete** — coarse-IP session/device listing, new-device alert, single/all-session revocation, read-only personal API tokens, IP retention, and PostgreSQL/API/WebSocket acceptance verified; see [`2026-12-session-device-security-center-id-013.md`](implementation/2026-12-session-device-security-center-id-013.md) |
 | 2 | `ID-014` | P0 | Audit security events | **Complete** — sanitized login/password/MFA/member/invitation/domain/export/deletion/owner events, append-only tenant-scoped records, authorized search/export, PostgreSQL acceptance and permission-gated UI verified; see [`2026-12-audit-security-events-id-014.md`](implementation/2026-12-audit-security-events-id-014.md) |
-| 2 | `ID-021` | P0 | Local-only authentication provider | Implementation/evidence not yet verified against acceptance criteria |
+| 2 | `ID-021` | P0 | Local-only authentication provider | **Complete** — local-only provider guard, normalized email lookup, disabled-account/session rejection, and offline PostgreSQL/API acceptance verified; see [`2026-12-local-only-auth-provider-id-021.md`](implementation/2026-12-local-only-auth-provider-id-021.md) |
 | 2 | `ID-022` | P0 | Offline recovery and administrator reset | Implementation/evidence not yet verified against acceptance criteria |
 | 2 | `ID-023` | P0 | QR member invitation lifecycle | Implementation/evidence not yet verified against acceptance criteria |
 | 2 | `PL-001` | P1 | Refactor App.tsx into route and shell boundaries | Implementation/evidence not yet verified against acceptance criteria |
@@ -262,9 +262,9 @@ ASVS mapping, external penetration test/retest, privacy lifecycle, load/soak and
 | 8 | `SEC-009` | P0 | Security scans and vulnerability management | Implementation/evidence not yet verified against acceptance criteria |
 | 8 | `SEC-010` | P0 | Penetration test and remediation | Implementation/evidence not yet verified against acceptance criteria |
 
-## Current first item
+## Current next item
 
-`ID-021` is next: local-only authentication provider. `ID-014` passed tenant-scoped append-only audit, authorized search/export, secret-sanitization, domain/export/deletion event, and PostgreSQL/API/UI acceptance checks. Its evidence record documents migration 029, the checksum, preview boundary, and deployment status.
+`ID-022` is next: offline recovery and administrator reset. `ID-021` closed with migration 030, a startup guard that rejects non-local providers, normalized email lookup, and offline acceptance checks. Its evidence record documents test results, the migration checksum, preview boundary, and deployment status.
 
 
 ## Progress update — 2026-12-17
@@ -328,3 +328,8 @@ ASVS mapping, external penetration test/retest, privacy lifecycle, load/soak and
 **Stage 2/8 checkpoint after ID-013:** `ID-013` is complete at **13/32 Stage 2 tasks and 13/170 tasks overall**. Migration 028 adds coarse-IP session/device inventory, new-browser notifications backed by a per-user device-key hash, single/all-session revocation, read-only personal API tokens, and raw-IP cleanup after 30 days. Revocation rejects subsequent API requests and WebSocket handshakes; active WebSockets close in the API process that holds the connection.
 
 **Verification:** API and contracts pass **74 tests across 14 files**; web passes **4 tests across 2 files**. Monorepo typechecks and the server-auth production build pass. The PostgreSQL-backed identity/session suite passes **20 cases**. Migration 028's recorded SHA-256 matches the SQL file. Local and forwarded preview endpoints return HTTP 200; the preview is synthetic, and no production or VPS deployment is claimed. The WebSocket connection registry is process-local; API authentication and new handshakes validate session state against PostgreSQL. **Next item:** `ID-014`, audit security events.
+
+
+## Progress update — 2026-12-17 (ID-021)
+
+`ID-021` is complete at **15/32 Stage 2 tasks and 15/170 tasks overall**. The local-only provider guard, normalized email lookup, disabled-account rejection, and migration 030 passed offline acceptance. API tests pass **82/82**, contract tests **7/7**, and web tests **6/6**. Monorepo typecheck and the `VITE_AUTH_MODE=server` production build pass. Migration 030 is recorded in [`2026-12-local-only-auth-provider-id-021.md`](implementation/2026-12-local-only-auth-provider-id-021.md) with its checksum and test details. The synthetic preview remains available; no production or VPS deployment has occurred. **Next item:** `ID-022`, offline recovery and administrator reset.

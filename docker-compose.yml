@@ -28,6 +28,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL using the soho_app runtime role}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
       SOHO_PUBLIC_HOSTNAME: ${SOHO_PUBLIC_HOSTNAME:?Set SOHO_PUBLIC_HOSTNAME to the exact public DNS name}
+      SOHO_AUTH_PROVIDER: ${SOHO_AUTH_PROVIDER:-local}
       APP_ORIGINS: ${APP_ORIGINS:-http://localhost:3000}
       TRUST_PROXY: "false"
       PGPOOL_MAX: ${PGPOOL_MAX:-12}

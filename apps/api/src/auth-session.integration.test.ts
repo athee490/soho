@@ -318,6 +318,38 @@ describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery",
     expect(revokedAccess.status).toBe(401);
   }, 30000);
 
+  it("normalizes owner and member login email and invalidates disabled member accounts", async () => {
+    const owner = await httpJson("/api/v1/auth/login", { email: "  SESSION-OWNER@EXAMPLE.TEST  ", password: "Valid-Test-Password-42!" });
+    expect(owner.status, JSON.stringify(owner.data)).toBe(200);
+    expect(owner.data.user.email).toBe("session-owner@example.test");
+    expect((await httpJson("/api/v1/auth/me", undefined, owner.cookies)).status).toBe(200);
+
+    const ownerMembership = owner.data.memberships[0];
+    const memberId = await insertTestMember("local-member@example.test", ownerMembership.organisationId, ownerMembership.workspaceId, "employee", []);
+    const member = await httpJson("/api/v1/auth/login", { email: " LOCAL-MEMBER@EXAMPLE.TEST ", password: "Member-Test-Password-42!" });
+    expect(member.status, JSON.stringify(member.data)).toBe(200);
+    expect(member.data.user.email).toBe("local-member@example.test");
+    expect((await httpJson("/api/v1/auth/me", undefined, member.cookies)).status).toBe(200);
+
+    const memberLogout = await httpJson("/api/v1/auth/logout", {}, member.cookies);
+    expect(memberLogout.status).toBe(200);
+    expect((await httpJson("/api/v1/auth/me", undefined, member.cookies)).status).toBe(401);
+
+    const activeMemberSession = await httpJson("/api/v1/auth/login", { email: "local-member@example.test", password: "Member-Test-Password-42!" });
+    expect(activeMemberSession.status).toBe(200);
+    await pool!.query("UPDATE users SET active=false WHERE id=$1", [memberId]);
+    expect((await httpJson("/api/v1/auth/me", undefined, activeMemberSession.cookies)).status).toBe(401);
+    const disabledLogin = await httpJson("/api/v1/auth/login", { email: "local-member@example.test", password: "Member-Test-Password-42!" });
+    expect(disabledLogin.status).toBe(401);
+    expect(disabledLogin.data.error.code).toBe("INVALID_CREDENTIALS");
+
+    const ownerLogout = await httpJson("/api/v1/auth/logout", {}, owner.cookies);
+    expect(ownerLogout.status).toBe(200);
+    expect((await httpJson("/api/v1/auth/me", undefined, owner.cookies)).status).toBe(401);
+    const memberHash = await pool!.query<{ password_hash: string }>("SELECT password_hash FROM users WHERE id=$1", [memberId]);
+    expect(memberHash.rows[0]?.password_hash.startsWith("$argon2id$")).toBe(true);
+  }, 30000);
+
   it("notifies on a new browser and recognizes the same browser without trusting it to bypass MFA", async () => {
     const first = await login();
     expect(first.status).toBe(200);

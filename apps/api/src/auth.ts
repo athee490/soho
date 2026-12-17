@@ -22,7 +22,7 @@ const secret = () => {
   if (!value || value.length < 32) throw Object.assign(new Error("JWT_SECRET must contain at least 32 characters."), { statusCode: 500, code: "MISCONFIGURED_SECRET" });
   return value;
 };
-const loginSchema = z.object({ email: z.string().email().max(320), password: z.string().min(1).max(256), otp: z.string().regex(/^\d{6}$/).optional(), recoveryCode: z.string().regex(/^[A-Za-z0-9_-]{40,60}$/).optional() }).refine(input => !(input.otp && input.recoveryCode), "Use either an authenticator code or an offline recovery code.");
+const loginSchema = z.object({ email: z.string().trim().email().max(320), password: z.string().min(1).max(256), otp: z.string().regex(/^\d{6}$/).optional(), recoveryCode: z.string().regex(/^[A-Za-z0-9_-]{40,60}$/).optional() }).refine(input => !(input.otp && input.recoveryCode), "Use either an authenticator code or an offline recovery code.");
 const uuidSchema = z.string().uuid();
 
 type SessionTokens = {
@@ -159,7 +159,7 @@ export async function requireTenant(request: Request, response: Response, next: 
 
 export async function login(input: unknown, deploymentOrganisationId?: string, deviceLabel = "Browser", context?: { sourceIp?: string; userAgent?: string; requestId?: string; deviceKey?: string }): Promise<SessionTokens> {
   const credentials = loginSchema.parse(input);
-  const result = await pool.query<{ id: string; email: string; name: string; password_hash: string; active: boolean; mfa_enabled: boolean; mfa_secret: string | null; mfa_secret_ciphertext: string | null }>("SELECT * FROM soho_login_user($1)", [credentials.email.toLowerCase()]);
+  const result = await pool.query<{ id: string; email: string; name: string; password_hash: string; active: boolean; mfa_enabled: boolean; mfa_secret: string | null; mfa_secret_ciphertext: string | null }>("SELECT * FROM soho_login_user($1)", [credentials.email.trim().toLowerCase()]);
   const user = result.rows[0];
   const passwordOk = await verifyPassword(credentials.password, user?.password_hash ?? DUMMY_ARGON2ID_HASH);
   if (!user?.active || !passwordOk) {
@@ -225,7 +225,7 @@ export async function verifyAccountPassword(userId: string, email: string, passw
 
 export async function verifyAccountPasswordWithRecovery(userId: string, email: string, password: string, otp?: string, recoveryCode?: string): Promise<string | undefined> {
   const result = await pool.query<{ id: string; password_hash: string; active: boolean; mfa_enabled: boolean; mfa_secret: string | null; mfa_secret_ciphertext: string | null }>(
-    "SELECT id,password_hash,active,mfa_enabled,mfa_secret,mfa_secret_ciphertext FROM soho_login_user($1)", [email.toLowerCase()],
+    "SELECT id,password_hash,active,mfa_enabled,mfa_secret,mfa_secret_ciphertext FROM soho_login_user($1)", [email.trim().toLowerCase()],
   );
   const user = result.rows[0];
   if (!user || user.id !== userId || !user.active || !await verifyPassword(password, user.password_hash)) return undefined;
