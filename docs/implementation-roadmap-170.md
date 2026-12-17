@@ -11,7 +11,7 @@ This roadmap sequences the 61-page Product & Engineering Master Specification (v
 - Close one task at a time only after code, migration, authorization, tests, docs and required evidence are present. Cross-task dependencies may be prepared, but do not mark dependent work closed early.
 - Baseline preview uses explicitly synthetic demo data. It is not the production deployment.
 
-**Current progress:** **Stage 2/8, 18/32 Stage 2 tasks, 18/170 tasks overall.** `ID-001` through `ID-014`, `ID-021` through `ID-023`, and `PL-001` are complete. `PL-002`, create a reusable design system, is next.
+**Current progress:** **Stage 2/8, 19/32 Stage 2 tasks, 19/170 tasks overall.** `ID-001` through `ID-014`, `ID-021` through `ID-023`, `PL-001`, and `PL-002` are complete. `PL-003`, server-only production mode, is next.
 
 ## Delivery stages
 
@@ -113,7 +113,7 @@ ASVS mapping, external penetration test/retest, privacy lifecycle, load/soak and
 | 2 | `ID-022` | P0 | Offline recovery and administrator reset | **Complete** — single-use hashed recovery, generic no-store responses, root-only audited host reset, session revocation and disabled-account preservation verified; see [`2026-12-offline-password-recovery-id-022.md`](implementation/2026-12-offline-password-recovery-id-022.md) |
 | 2 | `ID-023` | P0 | QR member invitation lifecycle | **Complete** — 256-bit digest-only tokens, one-time atomic claim and tenant/scope binding, local QR, lifecycle expiry/revocation, rollback and permission boundaries verified; see [`2026-12-qr-invitation-lifecycle-id-023.md`](implementation/2026-12-qr-invitation-lifecycle-id-023.md) |
 | 2 | `PL-001` | P1 | Refactor App.tsx into route and shell boundaries | **Complete** — explicit route table and lazy feature routes, auth/tenant/workspace/branch shell, route error boundary, direct URL/history behavior, tests and server-auth build verified; see [`2026-12-pl-001-route-shell-boundaries.md`](implementation/2026-12-pl-001-route-shell-boundaries.md) |
-| 2 | `PL-002` | P1 | Create reusable design system | Implementation/evidence not yet verified against acceptance criteria |
+| 2 | `PL-002` | P1 | Create reusable design system | **Complete** — shared tokens and controls, accessible fields/dialog/menu/mobile navigation, markup/accessibility tests and Chromium pixel baseline verified; see [`2026-12-pl-002-reusable-design-system.md`](implementation/2026-12-pl-002-reusable-design-system.md) |
 | 2 | `PL-003` | P0 | Server-only production mode | Implementation/evidence not yet verified against acceptance criteria |
 | 2 | `PL-004` | P0 | Organisation, workspace and branch context | Implementation/evidence not yet verified against acceptance criteria |
 | 2 | `PL-005` | P1 | Cursor pagination, sorting and filter builder | Implementation/evidence not yet verified against acceptance criteria |

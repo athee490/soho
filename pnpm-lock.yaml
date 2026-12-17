@@ -93,6 +93,9 @@ importers:
       '@soho/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@soho/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
       lucide-react:
         specifier: ^0.468.0
         version: 0.468.0(react@19.3.1)
@@ -149,6 +152,27 @@ importers:
 
   packages/contracts:
     devDependencies:
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
+      vitest:
+        specifier: ^2.1.8
+        version: 2.1.9(@types/node@22.20.8)
+
+  packages/ui:
+    devDependencies:
+      '@types/react':
+        specifier: ^19.0.3
+        version: 19.3.4
+      '@types/react-dom':
+        specifier: ^19.0.2
+        version: 19.3.0(@types/react@19.3.4)
+      react:
+        specifier: ^19.0.0
+        version: 19.3.1
+      react-dom:
+        specifier: ^19.0.0
+        version: 19.3.1(react@19.3.1)
       typescript:
         specifier: ^5.7.3
         version: 5.9.3

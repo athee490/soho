@@ -1,6 +1,6 @@
 import { useMemo, useState, type FormEvent } from "react";
-import { X } from "lucide-react";
 import type { DemoState, ModuleKey } from "@soho/contracts";
+import { Button, DateField, Dialog, MoneyField, SelectField, TextAreaField, TextField } from "./components";
 
 export type FieldOption = string | { value: string; label: string };
 export type FieldSpec = { key: string; label: string; type?: "text" | "email" | "date" | "number" | "select" | "textarea"; required?: boolean; options?: FieldOption[]; placeholder?: string; wide?: boolean };
@@ -48,7 +48,19 @@ export function RecordDialog({ module, entity, data, onClose, onSave }: { module
   const [values, setValues] = useState<Record<string, string>>(initial);
   const title = entity === "handoff" ? "Create Books draft" : `New ${entity}`;
   const submit = (event: FormEvent) => { event.preventDefault(); onSave(values); };
-  return <div className="modal-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}><form className="modal" onSubmit={submit}><div className="modal-head"><div><h2>{title}</h2><p>{moduleLabel(module)} · saved to the local demo workspace</p></div><button type="button" className="icon-button" aria-label="Close dialog" onClick={onClose}><X /></button></div><div className="form-grid">{fields.map(field => <div key={field.key} className={`form-field ${field.wide ? "full" : ""}`}><label htmlFor={`field-${field.key}`}>{field.label}{field.required && <span style={{ color: "#c14444" }}> *</span>}</label>{field.type === "select" ? <select id={`field-${field.key}`} value={values[field.key] ?? ""} required={field.required} onChange={event => setValues(current => ({ ...current, [field.key]: event.target.value }))}>{field.options?.map(option => { const value = typeof option === "string" ? option : option.value; const label = typeof option === "string" ? option : option.label; return <option key={value} value={value}>{label}</option>; })}</select> : field.type === "textarea" ? <textarea id={`field-${field.key}`} value={values[field.key] ?? ""} required={field.required} placeholder={field.placeholder} onChange={event => setValues(current => ({ ...current, [field.key]: event.target.value }))} /> : <input id={`field-${field.key}`} type={field.type ?? "text"} value={values[field.key] ?? ""} required={field.required} placeholder={field.placeholder} step={field.type === "number" ? "0.01" : undefined} onChange={event => setValues(current => ({ ...current, [field.key]: event.target.value }))} />}</div>)}</div><div className="modal-actions"><button type="button" className="button" onClick={onClose}>Cancel</button><button type="submit" className="button primary">Save {entity}</button></div></form></div>;
+  return <Dialog title={title} description={`${moduleLabel(module)} · saved to this workspace after submission.`} onClose={onClose}>
+    <form onSubmit={submit}>
+      <div className="form-grid">{fields.map(field => {
+        const props = { key: field.key, id: `field-${field.key}`, label: field.label, required: field.required, placeholder: field.placeholder, className: field.wide ? "full" : "", value: values[field.key] ?? "", onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => setValues(current => ({ ...current, [field.key]: event.target.value })) };
+        if (field.type === "select") return <SelectField {...props} options={field.options ?? []} />;
+        if (field.type === "textarea") return <TextAreaField {...props} rows={4} />;
+        if (field.type === "date") return <DateField {...props} />;
+        if (field.type === "number" && /INR|amount|price|value/i.test(field.label)) return <MoneyField {...props} />;
+        return <TextField {...props} type={field.type ?? "text"} {...(field.type === "number" ? { step: "0.01" } : {})} />;
+      })}</div>
+      <div className="modal-actions"><Button onClick={onClose}>Cancel</Button><Button type="submit" variant="primary">Save {entity}</Button></div>
+    </form>
+  </Dialog>;
 }
 
 function moduleLabel(module: ModuleKey) { return ({ home: "Home", books: "Soho Books", crm: "Soho CRM", people: "Soho People", inventory: "Soho Inventory", desk: "Soho Desk", projects: "Soho Projects", cliq: "Soho Cliq", mail: "Soho Mail", reports: "Reports", calendar: "Calendar", files: "Files", settings: "Settings" })[module]; }

@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@soho/contracts": "workspace:*",
+    "@soho/ui": "workspace:*",
     "lucide-react": "^0.468.0",
     "qrcode.react": "^4.2.0",
     "react": "^19.0.0",

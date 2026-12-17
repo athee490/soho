@@ -6,10 +6,11 @@
   "packageManager": "pnpm@10.4.1",
   "engines": { "node": ">=20" },
   "scripts": {
-    "dev": "pnpm --filter @soho/contracts build && pnpm --parallel --filter @soho/web --filter @soho/api dev",
-    "build": "pnpm --filter @soho/contracts build && pnpm --filter @soho/web build && pnpm --filter @soho/api build && pnpm --filter @soho/worker build",
-    "test": "pnpm --filter @soho/contracts test && pnpm --filter @soho/api test",
-    "typecheck": "pnpm --filter @soho/contracts typecheck && pnpm --filter @soho/web typecheck && pnpm --filter @soho/api typecheck",
+    "dev": "pnpm --filter @soho/contracts build && pnpm --filter @soho/ui typecheck && pnpm --parallel --filter @soho/web --filter @soho/api dev",
+    "build": "pnpm --filter @soho/contracts build && pnpm --filter @soho/ui typecheck && pnpm --filter @soho/web build && pnpm --filter @soho/api build && pnpm --filter @soho/worker build",
+    "test": "pnpm --filter @soho/contracts test && pnpm --filter @soho/ui test && pnpm --filter @soho/web test && pnpm --filter @soho/api test",
+    "test:visual": "pnpm --filter @soho/ui test:visual",
+    "typecheck": "pnpm --filter @soho/contracts typecheck && pnpm --filter @soho/ui typecheck && pnpm --filter @soho/web typecheck && pnpm --filter @soho/api typecheck",
     "lint": "pnpm typecheck",
     "ops:preflight": "bash infra/installer/preflight.sh",
     "ops:backup:verify": "bash infra/backup/verify.sh"
