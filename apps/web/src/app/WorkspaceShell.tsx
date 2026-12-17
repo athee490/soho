@@ -10,13 +10,13 @@ import { LoginScreen } from "../login-screen";
 import { AccountSecurityModal } from "../account-security";
 import { persistCreate, persistPatch, refreshWorkspace } from "../server-workflows";
 import { NotificationsPanel, QuickCreatePanel } from "../global-actions";
-import { assertProductionAuthMode, SERVER_MODE } from "../runtime-mode";
+import { assertProductionAuthMode, DEMO_MODE_ENABLED, SERVER_MODE } from "../runtime-mode";
 import { useBrowserRouter, RouterLink } from "./router";
 import { featureRoutes, resolveRoute, routePath } from "./routes";
 import { featureScreens } from "./feature-routes";
 import { RouteErrorBoundary } from "./RouteErrorBoundary";
 import { TenantContextProvider } from "./tenant-context";
-import { Menu as AccessibleMenu, MenuItem } from "../components";
+import { Button, Menu as AccessibleMenu, MenuItem } from "../components";
 
 assertProductionAuthMode();
 const STORAGE_KEY = "soho-one-demo-state-v1";
@@ -43,7 +43,7 @@ export default function WorkspaceShell() {
   const { pathname, navigate } = useBrowserRouter();
   const route = resolveRoute(pathname);
   const active: ModuleKey = route?.id ?? "home";
-  const [data, setData] = useState<DemoState>(loadState);
+  const [data, setData] = useState<DemoState>(() => DEMO_MODE_ENABLED ? loadState() : blankState());
   const [serverData, setServerData] = useState<DemoState>(blankState);
   const [authLoading, setAuthLoading] = useState(SERVER_MODE);
   const [authError, setAuthError] = useState("");
@@ -51,8 +51,10 @@ export default function WorkspaceShell() {
   const [membership, setMembership] = useState<Membership | null>(null);
   const [branchId, setBranchId] = useState("");
   const [workspaceLoading, setWorkspaceLoading] = useState(false);
-  const [orgId, setOrgId] = useState(() => { try { return localStorage.getItem(ORG_KEY) ?? "demo-soho-india"; } catch { return "demo-soho-india"; } });
-  const [role, setRole] = useState<RoleKey>(currentRole);
+  const [workspaceError, setWorkspaceError] = useState("");
+  const [workspaceRetry, setWorkspaceRetry] = useState(0);
+  const [orgId, setOrgId] = useState(() => { if (!DEMO_MODE_ENABLED) return ""; try { return localStorage.getItem(ORG_KEY) ?? "demo-soho-india"; } catch { return "demo-soho-india"; } });
+  const [role, setRole] = useState<RoleKey>(() => DEMO_MODE_ENABLED ? currentRole() : "viewer");
   const [mobileOpen, setMobileOpen] = useState(false);
   const mobileNavRef = useRef<HTMLElement>(null);
   const mobileToggleRef = useRef<HTMLButtonElement>(null);
@@ -85,11 +87,11 @@ export default function WorkspaceShell() {
   const orgContext: OrgContext = SERVER_MODE && membership ? { organisationId: membership.organisationId, organisationName: membership.organisationName, workspaceId: membership.workspaceId, workspaceName: membership.workspaceName, branchId: activeBranchId, branchName: activeBranchId ? `Branch ${membership.branchIds.indexOf(activeBranchId) + 1}` : "All workspace branches", currency: "INR", timeZone: "Asia/Kolkata", role: effectiveRole, permissions } : { organisationId: orgId, organisationName: orgId === "demo-soho-india" ? "Soho One Demo Pvt. Ltd." : "Northstar Operations (empty demo)", workspaceId: `${orgId}-workspace`, workspaceName: orgId === "demo-soho-india" ? "Bengaluru workspace" : "Mumbai workspace", branchId: "branch-demo", branchName: "Head office", currency: "INR", timeZone: "Asia/Kolkata", role: effectiveRole, permissions };
 
   useEffect(() => { if (pathname === "/") navigate(routePath("home"), { replace: true }); }, [pathname, navigate]);
-  useEffect(() => { if (SERVER_MODE) return; try { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); } catch { setToast("Browser storage is unavailable; demo changes will not persist after refresh."); } }, [data]);
-  useEffect(() => { if (SERVER_MODE) return; try { localStorage.setItem(ORG_KEY, orgId); } catch { /* storage is optional in demo mode */ } }, [orgId]);
-  useEffect(() => { if (SERVER_MODE) return; try { localStorage.setItem(ROLE_KEY, role); } catch { /* storage is optional in demo mode */ } }, [role]);
+  useEffect(() => { if (!DEMO_MODE_ENABLED) return; try { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); } catch { setToast("Browser storage is unavailable; demo changes will not persist after refresh."); } }, [data]);
+  useEffect(() => { if (!DEMO_MODE_ENABLED) return; try { localStorage.setItem(ORG_KEY, orgId); } catch { /* storage is optional in demo mode */ } }, [orgId]);
+  useEffect(() => { if (!DEMO_MODE_ENABLED) return; try { localStorage.setItem(ROLE_KEY, role); } catch { /* storage is optional in demo mode */ } }, [role]);
   useEffect(() => { if (!SERVER_MODE) return; let cancelled = false; apiClient.me().then(session => { if (!cancelled) acceptSession(session); }).catch(error => { if (!cancelled) { setAuthError(error instanceof Error ? error.message : "Sign in required."); setApiSession(null); } }).finally(() => { if (!cancelled) setAuthLoading(false); }); return () => { cancelled = true; }; }, []);
-  useEffect(() => { if (!SERVER_MODE || !membership || !workspaceScope) return; let cancelled = false; setWorkspaceLoading(true); loadWorkspace(workspaceScope).then(workspace => { if (!cancelled) setServerData(workspace); }).catch(error => { if (!cancelled) setToast(error instanceof Error ? error.message : "Workspace could not be loaded."); }).finally(() => { if (!cancelled) setWorkspaceLoading(false); }); return () => { cancelled = true; }; }, [membership?.organisationId, membership?.workspaceId, activeBranchId]);
+  useEffect(() => { if (!SERVER_MODE || !membership || !workspaceScope) return; let cancelled = false; setWorkspaceLoading(true); setWorkspaceError(""); setServerData(blankState()); loadWorkspace(workspaceScope).then(workspace => { if (!cancelled) setServerData(workspace); }).catch(error => { if (!cancelled) setWorkspaceError(error instanceof Error ? error.message : "Workspace could not be loaded."); }).finally(() => { if (!cancelled) setWorkspaceLoading(false); }); return () => { cancelled = true; }; }, [membership?.organisationId, membership?.workspaceId, activeBranchId, workspaceRetry]);
   useEffect(() => { if (!toast) return; const timer = window.setTimeout(() => setToast(""), 3200); return () => window.clearTimeout(timer); }, [toast]);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -426,6 +428,7 @@ export default function WorkspaceShell() {
   if (SERVER_MODE && authLoading) return <main style={{ minHeight: "100vh", display: "grid", placeItems: "center", color: "#61738c", fontSize: 12 }}>Checking your Soho workspace…</main>;
   if (SERVER_MODE && !apiSession) return <LoginScreen onLogin={session => { acceptSession(session); setAuthLoading(false); }} error={authError} />;
   if (SERVER_MODE && apiSession && !membership) return <main style={{ minHeight: "100vh", display: "grid", placeItems: "center", padding: 20 }}><section className="card" style={{ maxWidth: 440, padding: 24 }}><h1 className="page-title">No workspace access</h1><p className="page-description">Your account is signed in but has no active organisation/workspace membership. Ask an organisation administrator to assign access.</p><button className="button" style={{ marginTop: 16 }} onClick={() => { void apiClient.logout().finally(() => { setApiSession(null); setAuthError(""); }); }}>Sign out</button></section></main>;
+  if (SERVER_MODE && apiSession && membership && workspaceError) return <main style={{ minHeight: "100vh", display: "grid", placeItems: "center", padding: 20 }}><section className="card" role="alert" style={{ maxWidth: 520, padding: 24 }}><div className="eyebrow">Server connection required</div><h1 className="page-title">Workspace data unavailable</h1><p className="page-description">Soho could not load this workspace from the API. Browser demo records were not used.</p><p className="project-meta" style={{ marginTop: 12 }}>{workspaceError}</p><div className="modal-actions" style={{ marginTop: 18 }}><Button onClick={() => setWorkspaceRetry(value => value + 1)}>Retry</Button><Button variant="primary" onClick={() => { void apiClient.logout().finally(() => { setApiSession(null); setMembership(null); setServerData(blankState()); }); }}>Sign out</Button></div></section></main>;
 
   return <TenantContextProvider value={orgContext}><div className="app-shell">
     <aside ref={mobileNavRef} id="workspace-navigation" className={`sidebar ${mobileOpen ? "mobile-open" : ""}`} aria-label="Main navigation">

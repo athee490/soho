@@ -11,7 +11,7 @@ This roadmap sequences the 61-page Product & Engineering Master Specification (v
 - Close one task at a time only after code, migration, authorization, tests, docs and required evidence are present. Cross-task dependencies may be prepared, but do not mark dependent work closed early.
 - Baseline preview uses explicitly synthetic demo data. It is not the production deployment.
 
-**Current progress:** **Stage 2/8, 19/32 Stage 2 tasks, 19/170 tasks overall.** `ID-001` through `ID-014`, `ID-021` through `ID-023`, `PL-001`, and `PL-002` are complete. `PL-003`, server-only production mode, is next.
+**Current progress:** **Stage 2/8, 20/32 Stage 2 tasks, 20/170 tasks overall.** `ID-001` through `ID-014`, `ID-021` through `ID-023`, and `PL-001` through `PL-003` are complete. `PL-004`, organisation, workspace and branch context, is next.
 
 ## Delivery stages
 
@@ -114,7 +114,7 @@ ASVS mapping, external penetration test/retest, privacy lifecycle, load/soak and
 | 2 | `ID-023` | P0 | QR member invitation lifecycle | **Complete** — 256-bit digest-only tokens, one-time atomic claim and tenant/scope binding, local QR, lifecycle expiry/revocation, rollback and permission boundaries verified; see [`2026-12-qr-invitation-lifecycle-id-023.md`](implementation/2026-12-qr-invitation-lifecycle-id-023.md) |
 | 2 | `PL-001` | P1 | Refactor App.tsx into route and shell boundaries | **Complete** — explicit route table and lazy feature routes, auth/tenant/workspace/branch shell, route error boundary, direct URL/history behavior, tests and server-auth build verified; see [`2026-12-pl-001-route-shell-boundaries.md`](implementation/2026-12-pl-001-route-shell-boundaries.md) |
 | 2 | `PL-002` | P1 | Create reusable design system | **Complete** — shared tokens and controls, accessible fields/dialog/menu/mobile navigation, markup/accessibility tests and Chromium pixel baseline verified; see [`2026-12-pl-002-reusable-design-system.md`](implementation/2026-12-pl-002-reusable-design-system.md) |
-| 2 | `PL-003` | P0 | Server-only production mode | Implementation/evidence not yet verified against acceptance criteria |
+| 2 | `PL-003` | P0 | Server-only production mode | **Complete** — server-only production build/startup/preview guards, compile-time disabled demo storage, persistent API error handling, and Chromium smoke across all 13 business routes; see [`2026-12-pl-003-server-only-production-mode.md`](implementation/2026-12-pl-003-server-only-production-mode.md) |
 | 2 | `PL-004` | P0 | Organisation, workspace and branch context | Implementation/evidence not yet verified against acceptance criteria |
 | 2 | `PL-005` | P1 | Cursor pagination, sorting and filter builder | Implementation/evidence not yet verified against acceptance criteria |
 | 2 | `PL-006` | P1 | Global search and command palette | Implementation/evidence not yet verified against acceptance criteria |
@@ -264,7 +264,7 @@ ASVS mapping, external penetration test/retest, privacy lifecycle, load/soak and
 
 ## Current next item
 
-`ID-022` is complete: **16/32 Stage 2 tasks and 16/170 tasks overall**. Offline single-use recovery codes remain hashed; administrator password reset now runs only through the root/sudo host console, with exact account confirmation, hidden repeated password entry, Argon2id hashing, session revocation, disabled-account preservation, and operator/time audit. Acceptance details are in [`2026-12-offline-password-recovery-id-022.md`](implementation/2026-12-offline-password-recovery-id-022.md). **Next item:** `ID-023`, QR member invitation lifecycle.
+`PL-003` is complete: **20/32 Stage 2 tasks and 20/170 tasks overall**. Production builds and previews require server authentication; demo localStorage is disabled at build time, and API failures remain visible instead of falling back to synthetic records. Acceptance evidence is in [`2026-12-pl-003-server-only-production-mode.md`](implementation/2026-12-pl-003-server-only-production-mode.md). **Next item:** `PL-004`, organisation, workspace and branch context.
 
 
 ## Progress update — 2026-12-17
@@ -333,3 +333,10 @@ ASVS mapping, external penetration test/retest, privacy lifecycle, load/soak and
 ## Progress update — 2026-12-17 (ID-021)
 
 `ID-021` is complete at **15/32 Stage 2 tasks and 15/170 tasks overall**. The local-only provider guard, normalized email lookup, disabled-account rejection, and migration 030 passed offline acceptance. API tests pass **82/82**, contract tests **7/7**, and web tests **6/6**. Monorepo typecheck and the `VITE_AUTH_MODE=server` production build pass. Migration 030 is recorded in [`2026-12-local-only-auth-provider-id-021.md`](implementation/2026-12-local-only-auth-provider-id-021.md) with its checksum and test details. The synthetic preview remains available; no production or VPS deployment has occurred. **Next item:** `ID-022`, offline recovery and administrator reset.
+
+
+## Progress update — 2026-12-17 (PL-003)
+
+**Stage 2/8:** `PL-003` is complete at **20/32 Stage 2 tasks and 20/170 tasks overall**. Production builds, production-mode server starts and production previews reject demo/local authentication. Demo localStorage use is compile-time disabled in production bundles. API authentication failures stay on the sign-in screen; workspace API failures show a persistent retry/sign-out error instead of synthetic data. The acceptance note is [`2026-12-pl-003-server-only-production-mode.md`](implementation/2026-12-pl-003-server-only-production-mode.md).
+
+**Verification:** `pnpm test` passes: contracts **7**, UI **4**, web **16**, and API **60 passed / 28 skipped** (PostgreSQL integration environment required for skipped tests). `pnpm typecheck` and `VITE_AUTH_MODE=server pnpm build` pass. `pnpm test:production-auth` passes, including production build/startup/preview rejection and all **13** feature routes. The post-auth workspace outage shows a persistent error with no demo-storage reads. The port-5173 preview remains available with HTTP 200. No production or VPS deployment occurred. **Next item:** `PL-004`, organisation, workspace and branch context.

@@ -7,6 +7,7 @@ ARG VITE_AUTH_MODE=server
 ARG VITE_API_BASE_URL=
 ENV VITE_AUTH_MODE=${VITE_AUTH_MODE}
 ENV VITE_API_BASE_URL=${VITE_API_BASE_URL}
+RUN test "$VITE_AUTH_MODE" = "server" || { echo "Refusing a production image without VITE_AUTH_MODE=server." >&2; exit 1; }
 RUN corepack pnpm build
 
 FROM node:22-slim AS api-runtime

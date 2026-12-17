@@ -10,6 +10,7 @@
     "build": "pnpm --filter @soho/contracts build && pnpm --filter @soho/ui typecheck && pnpm --filter @soho/web build && pnpm --filter @soho/api build && pnpm --filter @soho/worker build",
     "test": "pnpm --filter @soho/contracts test && pnpm --filter @soho/ui test && pnpm --filter @soho/web test && pnpm --filter @soho/api test",
     "test:visual": "pnpm --filter @soho/ui test:visual",
+    "test:production-auth": "pnpm --filter @soho/web test:production-auth",
     "typecheck": "pnpm --filter @soho/contracts typecheck && pnpm --filter @soho/ui typecheck && pnpm --filter @soho/web typecheck && pnpm --filter @soho/api typecheck",
     "lint": "pnpm typecheck",
     "ops:preflight": "bash infra/installer/preflight.sh",

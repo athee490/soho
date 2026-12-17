@@ -61,9 +61,23 @@ async function request<T>(path: string, options: RequestInit = {}, scope?: ApiSc
     if (await refreshAccess()) response = await send();
   }
   if (response.status === 204) return undefined as T;
-  const payload = await response.json().catch(() => ({})) as { error?: { message?: string }; [key: string]: unknown };
-  if (!response.ok) throw new Error(payload.error?.message ?? `Request failed (${response.status}).`);
+  let payload: unknown;
+  try { payload = await response.json(); }
+  catch { throw new Error(response.ok ? "The API returned an invalid JSON response." : `Request failed (${response.status}).`); }
+  if (!response.ok) {
+    const message = payload && typeof payload === "object" ? (payload as { error?: { message?: string } }).error?.message : undefined;
+    throw new Error(message ?? `Request failed (${response.status}).`);
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("The API returned an invalid JSON response.");
   return payload as T;
+}
+
+function assertSessionPayload(payload: unknown): asserts payload is SessionInfo {
+  if (!payload || typeof payload !== "object") throw new Error("The API returned an invalid authentication session.");
+  const session = payload as Partial<SessionInfo>;
+  if (!session.user || typeof session.user.id !== "string" || typeof session.user.email !== "string" || typeof session.user.name !== "string" || !Array.isArray(session.memberships)) {
+    throw new Error("The API returned an invalid authentication session.");
+  }
 }
 
 async function downloadCsv(path: string, scope: ApiScope): Promise<Blob> {
@@ -84,14 +98,14 @@ function auditQuery(filters: AuditFilters): string {
 }
 
 export const apiClient = {
-  login: (email: string, password: string, secondFactor?: string) => request<SessionInfo & { expiresAt: string }>("/api/v1/auth/login", { method: "POST", body: JSON.stringify({ email, password, ...(secondFactor ? /^\d{6}$/.test(secondFactor) ? { otp: secondFactor } : { recoveryCode: secondFactor } : {}) }) }),
+  login: async (email: string, password: string, secondFactor?: string) => { const session = await request<unknown>("/api/v1/auth/login", { method: "POST", body: JSON.stringify({ email, password, ...(secondFactor ? /^\d{6}$/.test(secondFactor) ? { otp: secondFactor } : { recoveryCode: secondFactor } : {}) }) }); assertSessionPayload(session); return session as SessionInfo & { expiresAt: string }; },
   setupMfa: (currentPassword: string, currentOtp?: string) => request<{ data: { secret: string; issuer: string; account: string; otpauth: string }; warning: string }>("/api/v1/auth/mfa/setup", { method: "POST", body: JSON.stringify({ currentPassword, ...(currentOtp ? { currentOtp } : {}) }) }),
   enableMfa: (currentPassword: string, secret: string, code: string, currentOtp?: string) => request<{ success: true; codes: string[]; message: string }>("/api/v1/auth/mfa/enable", { method: "POST", body: JSON.stringify({ currentPassword, secret, code, ...(currentOtp ? { currentOtp } : {}) }) }),
   disableMfa: (currentPassword: string, secondFactor: string) => request<{ success: true; message: string }>("/api/v1/auth/mfa/disable", { method: "POST", body: JSON.stringify({ currentPassword, ...(/^\d{6}$/.test(secondFactor) ? { otp: secondFactor } : { recoveryCode: secondFactor }) }) }),
   changePassword: (currentPassword: string, newPassword: string, otp?: string) => request<{ success: true; message: string }>("/api/v1/auth/password/change", { method: "POST", body: JSON.stringify({ currentPassword, newPassword, ...(otp ? { otp } : {}) }) }),
   issueRecoveryCodes: (currentPassword: string, otp?: string) => request<{ data: { codes: string[]; expiresAt: string }; warning: string }>("/api/v1/auth/recovery-codes", { method: "POST", body: JSON.stringify({ currentPassword, ...(otp ? { otp } : {}) }) }),
   recoverPassword: (email: string, recoveryCode: string, newPassword: string) => request<{ success: true; message: string }>("/api/v1/auth/recovery/complete", { method: "POST", body: JSON.stringify({ email, recoveryCode, newPassword }) }),
-  me: () => request<SessionInfo>("/api/v1/auth/me"),
+  me: async () => { const session = await request<unknown>("/api/v1/auth/me"); assertSessionPayload(session); return session; },
   logout: () => request<{ success: true }>("/api/v1/auth/logout", { method: "POST" }),
   listSecuritySessions: () => request<{ data: SecuritySessionInfo[] }>("/api/v1/auth/sessions"),
   revokeSecuritySession: (sessionId: string) => request<{ success: true }>(`/api/v1/auth/sessions/${encodeURIComponent(sessionId)}/revoke`, { method: "POST", body: "{}" }),

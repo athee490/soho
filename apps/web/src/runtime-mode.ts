@@ -1,14 +1,16 @@
-export const AUTH_MODE = import.meta.env.VITE_AUTH_MODE ?? "server";
-export const SERVER_MODE = AUTH_MODE === "server";
+declare const __SOHO_DEMO_ENABLED__: boolean;
+
+export const DEMO_MODE_ENABLED = __SOHO_DEMO_ENABLED__;
+export const AUTH_MODE = DEMO_MODE_ENABLED ? "demo" : "server";
+export const SERVER_MODE = !DEMO_MODE_ENABLED;
 export const IS_PRODUCTION_BUILD = import.meta.env.PROD;
 
 /**
- * Production must never fall back to browser-stored synthetic records. The Vite
- * config rejects an invalid production build; this runtime assertion protects
- * deployments that copy a prebuilt bundle into a different host.
+ * Production must never fall back to browser-stored synthetic records. Vite
+ * rejects non-server builds and previews; this assertion guards the bundle too.
  */
 export function assertProductionAuthMode(): void {
-  if (IS_PRODUCTION_BUILD && !SERVER_MODE) {
+  if (IS_PRODUCTION_BUILD && DEMO_MODE_ENABLED) {
     throw new Error("Soho production builds require VITE_AUTH_MODE=server.");
   }
 }
