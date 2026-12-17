@@ -14,6 +14,8 @@ import { createFixedWindowLimiter } from "./rate-limit.js";
 import { validateUpdateRecord } from "./update-rules.js";
 import { makeCursor, pageSizeSchema, parseCursor } from "./pagination.js";
 import { probeCapabilities, systemHealth } from "./health.js";
+import { digestInvitationToken, issueInvitationToken } from "./invitations.js";
+import { getObject, putObject } from "./storage.js";
 
 const app = express();
 const port = Number(process.env.PORT ?? 8080);
@@ -30,6 +32,7 @@ app.use(helmet({ contentSecurityPolicy: { directives: { defaultSrc: ["'self'"], 
 const allowedOrigins = (process.env.APP_ORIGINS ?? "http://localhost:5173,http://localhost:3000").split(",").map(value => value.trim()).filter(Boolean);
 app.use(cors({ origin: (origin, callback) => { if (!origin || allowedOrigins.includes(origin)) callback(null, true); else callback(new Error("Origin not permitted by CORS.")); }, credentials: true, methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"], allowedHeaders: ["Content-Type", "Authorization", "X-Organisation-Id", "X-Workspace-Id", "X-Branch-Id", "If-Match", "X-Request-Id"] }));
 app.use(express.json({ limit: process.env.JSON_BODY_LIMIT ?? "1mb", strict: true }));
+app.use("/api/v1/files/upload", express.raw({ type: "application/octet-stream", limit: process.env.FILE_UPLOAD_LIMIT ?? "25mb" }));
 app.use(cookieParser());
 app.use(enforceTrustedOrigin);
 
@@ -46,7 +49,106 @@ const loginLimiter = createFixedWindowLimiter(Number(process.env.LOGIN_MAX_ATTEM
 app.post("/api/v1/auth/login", loginLimiter, async (request, response, next) => { try { const result = await login(request.body); setSessionCookie(response, result.token, result.expiresAt); const memberships = await pool.query(`SELECT organisation_id AS "organisationId", organisation_name AS "organisationName", workspace_id AS "workspaceId", workspace_name AS "workspaceName", role, branch_ids AS "branchIds" FROM soho_list_memberships($1)`, [result.user.id]); response.json({ user: result.user, memberships: memberships.rows, expiresAt: result.expiresAt.toISOString() }); } catch (error) { next(error); } });
 app.get("/api/v1/auth/me", authenticate, async (request, response, next) => { try { const user = requireAuth(request); const memberships = await pool.query(`SELECT organisation_id AS "organisationId", organisation_name AS "organisationName", workspace_id AS "workspaceId", workspace_name AS "workspaceName", role, branch_ids AS "branchIds" FROM soho_list_memberships($1)`, [user.userId]); response.json({ user: { id: user.userId, email: user.email, name: user.name }, memberships: memberships.rows }); } catch (error) { next(error); } });
 app.post("/api/v1/auth/logout", authenticate, async (request, response, next) => { try { await revokeCurrentSession(request, response); response.json({ success: true }); } catch (error) { next(error); } });
+app.post("/api/v1/auth/mfa/setup", authenticate, async (request, response, next) => { try { const user = requireAuth(request); const secret = (await import("./mfa.js")).generateTotpSecret(); response.json({ data: { secret, issuer: "Soho One", account: user.email, otpauth: `otpauth://totp/Soho%20One:${encodeURIComponent(user.email)}?secret=${secret}&issuer=Soho%20One&algorithm=SHA1&digits=6&period=30` }, warning: "Store the secret only in the authenticator and confirm enrollment once. Never log or upload it." }); } catch (error) { next(error); } });
+app.post("/api/v1/auth/mfa/enable", authenticate, async (request, response, next) => { try { const user = requireAuth(request); const input = z.object({ secret: z.string().min(16).max(64), code: z.string().regex(/^\d{6}$/), recoveryCodes: z.array(z.string().min(12).max(64)).length(8) }).parse(request.body); const { verifyTotp } = await import("./mfa.js"); if (!verifyTotp(input.secret, input.code)) throw Object.assign(new Error("The authenticator code is invalid."), { statusCode: 400, code: "INVALID_MFA_CODE" }); const hashes = input.recoveryCodes.map(code => crypto.createHash("sha256").update(code).digest("hex")); await pool.query("SELECT soho_set_mfa($1,$2,true,$3::text[])", [user.userId, input.secret, hashes]); response.json({ success: true, message: "MFA is enabled for this account. Keep recovery codes offline." }); } catch (error) { next(error); } });
 app.get("/api/v1/organisations", authenticate, async (request, response, next) => { try { const user = requireAuth(request); const result = await pool.query(`SELECT organisation_id AS "organisationId", organisation_name AS "organisationName", organisation_slug AS slug, workspace_id AS "workspaceId", workspace_name AS "workspaceName", workspace_slug AS "workspaceSlug", role, branch_ids AS "branchIds" FROM soho_list_memberships($1)`, [user.userId]); response.json({ data: result.rows }); } catch (error) { next(error); } });
+
+app.post("/api/v1/files/upload", authenticate, requireTenant, async (request, response, next) => {
+  try {
+    const tenant = request.tenant!; assertPermission(ROLE_PERMISSIONS[tenant.membership.role], "files:create");
+    const content = Buffer.isBuffer(request.body) ? request.body : Buffer.alloc(0);
+    if (!content.length) throw Object.assign(new Error("Upload body is empty."), { statusCode: 400, code: "EMPTY_UPLOAD" });
+    const filename = request.header("x-file-name") ?? "upload"; const mimeType = request.header("content-type") ?? "application/octet-stream";
+    const stored = await putObject({ organisationId: tenant.scope.organisationId, content, filename });
+    const row = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(`INSERT INTO file_objects (organisation_id,workspace_id,object_key,version,original_name,mime_type,byte_size,sha256,scan_status,created_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending',$9) RETURNING id::text,object_key AS "objectKey",version,original_name AS "originalName",mime_type AS "mimeType",byte_size AS "byteSize",sha256,scan_status AS "scanStatus",created_at AS "createdAt"`, [tenant.scope.organisationId, tenant.scope.workspaceId, stored.objectId, stored.version, stored.filename, mimeType, stored.bytes, stored.checksum, tenant.membership.userId])).rows[0]);
+    response.status(201).json({ data: row, message: "File is quarantined until the scanner records a clean verdict." });
+  } catch (error) { next(error); }
+});
+
+app.get("/api/v1/files/:objectKey/:version", authenticate, requireTenant, async (request, response, next) => {
+  try {
+    const tenant = request.tenant!; assertPermission(ROLE_PERMISSIONS[tenant.membership.role], "files:read"); const objectKey = z.string().uuid().parse(request.params.objectKey); const version = z.coerce.number().int().positive().parse(request.params.version);
+    const row = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(`SELECT original_name AS "originalName",mime_type AS "mimeType",scan_status AS "scanStatus",byte_size AS "byteSize" FROM file_objects WHERE organisation_id=$1 AND workspace_id=$2 AND object_key=$3 AND version=$4`, [tenant.scope.organisationId, tenant.scope.workspaceId, objectKey, version])).rows[0]);
+    if (!row || row.scanStatus !== "clean") throw Object.assign(new Error("File is not available until antivirus scanning succeeds."), { statusCode: 423, code: "FILE_QUARANTINED" });
+    const content = await getObject(tenant.scope.organisationId, objectKey, version); response.type(row.mimeType).setHeader("Content-Disposition", `attachment; filename="${String(row.originalName).replace(/["\\\r\n]/g, "_")}"`).send(content);
+  } catch (error) { next(error); }
+});
+
+app.post("/api/v1/invitations/claim", async (request, response, next) => {
+  try {
+    const input = z.object({ token: z.string().min(40).max(100), email: z.string().email().max(320), name: z.string().trim().min(1).max(200), password: z.string().min(14).max(256) }).parse(request.body);
+    if (!/[A-Z]/.test(input.password) || !/[a-z]/.test(input.password) || !/\d/.test(input.password) || !/[^A-Za-z0-9]/.test(input.password)) throw Object.assign(new Error("Password must include upper/lowercase letters, a digit and a symbol."), { statusCode: 400, code: "WEAK_PASSWORD" });
+    const bcrypt = await import("bcryptjs");
+    const result = await pool.query("SELECT * FROM soho_claim_invitation($1,$2,$3,$4)", [digestInvitationToken(input.token), input.email.toLowerCase(), input.name, await bcrypt.hash(input.password, 12)]);
+    response.status(201).json({ data: { userId: result.rows[0]?.user_id, organisationId: result.rows[0]?.organisation_id, workspaceId: result.rows[0]?.workspace_id, role: result.rows[0]?.role }, message: "Invitation claimed. You can now sign in with local authentication." });
+  } catch (error) { next(error); }
+});
+
+app.post("/api/v1/invitations", authenticate, requireTenant, async (request, response, next) => {
+  try {
+    const tenant = request.tenant!; assertPermission(ROLE_PERMISSIONS[tenant.membership.role], "settings:update");
+    const input = z.object({ email: z.string().email().max(320).optional(), role: z.enum(["admin","manager","accountant","sales","employee","support_agent","viewer"]), branchIds: z.array(z.string().uuid()).max(50).default([]), expiresInHours: z.number().int().min(1).max(720).default(72), maxUses: z.literal(1).default(1) }).parse(request.body);
+    if (input.branchIds.some(id => tenant.membership.branchIds.length > 0 && !tenant.membership.branchIds.includes(id))) throw Object.assign(new Error("Invitation branch scope exceeds the inviter's branch scope."), { statusCode: 403, code: "FORBIDDEN_BRANCH" });
+    const issued = issueInvitationToken();
+    const row = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(`INSERT INTO invitations (organisation_id,workspace_id,inviter_user_id,email,token_digest,role,branch_ids,expires_at,max_uses) VALUES ($1,$2,$3,$4,$5,$6,$7::uuid[],$8,1) RETURNING id::text,expires_at AS "expiresAt"`, [tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.userId, input.email?.toLowerCase() ?? null, issued.digest, input.role, input.branchIds, new Date(Date.now() + input.expiresInHours * 3600_000)])).rows[0]);
+    response.status(201).json({ data: { ...row, token: issued.token, claimPath: "/invite/claim" }, warning: "The token is shown once. Store it in the local QR invitation or secure handoff." });
+  } catch (error) { next(error); }
+});
+
+app.post("/api/v1/invitations/:id/revoke", authenticate, requireTenant, async (request, response, next) => {
+  try { const tenant = request.tenant!; assertPermission(ROLE_PERMISSIONS[tenant.membership.role], "settings:update"); const id = z.string().uuid().parse(request.params.id); const result = await withTenant(tenant.membership, tenant.scope, async ({ client }) => client.query("UPDATE invitations SET revoked_at=now() WHERE id=$1 AND organisation_id=$2 AND workspace_id=$3 AND revoked_at IS NULL RETURNING id::text", [id, tenant.scope.organisationId, tenant.scope.workspaceId])); if (!result.rowCount) throw Object.assign(new Error("Invitation not found or already revoked."), { statusCode: 404, code: "NOT_FOUND" }); response.json({ success: true }); } catch (error) { next(error); }
+});
+
+app.get("/api/v1/notifications", authenticate, requireTenant, async (request, response, next) => {
+  try { const tenant = request.tenant!; assertPermission(ROLE_PERMISSIONS[tenant.membership.role], "home:read"); const limit = pageSizeSchema.parse(request.query.limit); const rows = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(`SELECT id::text,title,body,link,read_at AS "readAt",source_module AS "sourceModule",source_entity AS "sourceEntity",source_record_id AS "sourceRecordId",created_at AS "createdAt" FROM notifications WHERE organisation_id=$1 AND workspace_id=$2 AND recipient_user_id=$3 ORDER BY created_at DESC LIMIT $4`, [tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.userId, limit])).rows); response.json({ data: rows }); } catch (error) { next(error); }
+});
+
+app.post("/api/v1/notifications/:id/read", authenticate, requireTenant, async (request, response, next) => {
+  try { const tenant = request.tenant!; const id = z.string().uuid().parse(request.params.id); await withTenant(tenant.membership, tenant.scope, async ({ client }) => client.query("UPDATE notifications SET read_at=coalesce(read_at,now()) WHERE id=$1 AND organisation_id=$2 AND workspace_id=$3 AND recipient_user_id=$4", [id, tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.userId])); response.json({ success: true }); } catch (error) { next(error); }
+});
+
+app.get("/api/v1/directory", authenticate, requireTenant, async (request, response, next) => {
+  try { const tenant = request.tenant!; const result = await pool.query("SELECT * FROM soho_list_workspace_users($1,$2)", [tenant.scope.organisationId, tenant.scope.workspaceId]); response.json({ data: result.rows }); } catch (error) { next(error); }
+});
+
+app.post("/api/v1/mail/internal", authenticate, requireTenant, async (request, response, next) => {
+  try {
+    const tenant = request.tenant!; assertPermission(ROLE_PERMISSIONS[tenant.membership.role], "mail:create");
+    const input = z.object({ recipientUserId: z.string().uuid(), subject: z.string().trim().min(1).max(250), body: z.string().min(1).max(100000), threadId: z.string().uuid().optional() }).parse(request.body);
+    const row = await withTenant(tenant.membership, tenant.scope, async ({ client }) => {
+      const recipient = await client.query("SELECT 1 FROM soho_list_workspace_users($1,$2) WHERE id=$3", [tenant.scope.organisationId, tenant.scope.workspaceId, input.recipientUserId]);
+      if (!recipient.rowCount) throw Object.assign(new Error("Recipient is not an active member of this workspace."), { statusCode: 400, code: "INVALID_RECIPIENT" });
+      const result = await client.query(`INSERT INTO internal_mail_messages (organisation_id,workspace_id,sender_user_id,recipient_user_id,thread_id,subject,body,folder) VALUES ($1,$2,$3,$4,$5,$6,$7,'Inbox') RETURNING id::text,subject,body,created_at AS "createdAt"`, [tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.userId, input.recipientUserId, input.threadId ?? null, input.subject, input.body]);
+      await client.query(`INSERT INTO notifications (organisation_id,workspace_id,recipient_user_id,actor_user_id,source_module,source_entity,source_record_id,title,body,link,idempotency_key) VALUES ($1,$2,$3,$4,'mail','internal',NULL,$5,$6,NULL,$7) ON CONFLICT DO NOTHING`, [tenant.scope.organisationId, tenant.scope.workspaceId, input.recipientUserId, tenant.membership.userId, `New internal message: ${input.subject}`, input.body.slice(0, 500), `mail:${result.rows[0].id}`]);
+      return result.rows[0];
+    });
+    response.status(201).json({ data: row, internalOnly: true });
+  } catch (error) { next(error); }
+});
+
+app.get("/api/v1/mail/internal", authenticate, requireTenant, async (request, response, next) => {
+  try { const tenant = request.tenant!; const folder = z.enum(["Inbox","Sent","Announcements"]).catch("Inbox").parse(request.query.folder); const rows = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(`SELECT id::text,sender_user_id AS "senderUserId",recipient_user_id AS "recipientUserId",subject,body,folder,read_at AS "readAt",created_at AS "createdAt" FROM internal_mail_messages WHERE organisation_id=$1 AND workspace_id=$2 AND ((folder=$3 AND recipient_user_id=$4) OR (folder='Inbox' AND sender_user_id=$4 AND $3='Sent')) ORDER BY created_at DESC LIMIT 200`, [tenant.scope.organisationId, tenant.scope.workspaceId, folder, tenant.membership.userId])).rows); response.json({ data: rows, internalOnly: true }); } catch (error) { next(error); }
+});
+
+app.post("/api/v1/mail/internal/:id/read", authenticate, requireTenant, async (request, response, next) => {
+  try { const tenant = request.tenant!; const id = z.string().uuid().parse(request.params.id); await withTenant(tenant.membership, tenant.scope, async ({ client }) => client.query("UPDATE internal_mail_messages SET read_at=coalesce(read_at,now()) WHERE id=$1 AND organisation_id=$2 AND workspace_id=$3 AND recipient_user_id=$4", [id, tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.userId])); response.json({ success: true }); } catch (error) { next(error); }
+});
+
+app.post("/api/v1/cliq/channels", authenticate, requireTenant, async (request, response, next) => {
+  try { const tenant = request.tenant!; assertPermission(ROLE_PERMISSIONS[tenant.membership.role], "cliq:create"); const input = z.object({ name: z.string().trim().min(1).max(120), topic: z.string().max(500).default(""), memberUserIds: z.array(z.string().uuid()).max(200).default([]) }).parse(request.body); const row = await withTenant(tenant.membership, tenant.scope, async ({ client }) => { const inserted = await client.query(`INSERT INTO cliq_channels (organisation_id,workspace_id,name,topic,created_by) VALUES ($1,$2,$3,$4,$5) RETURNING id::text,name,topic,created_at AS "createdAt"`, [tenant.scope.organisationId, tenant.scope.workspaceId, input.name, input.topic, tenant.membership.userId]); const ids = [...new Set([tenant.membership.userId, ...input.memberUserIds])]; await client.query("INSERT INTO cliq_channel_members(channel_id,user_id) SELECT $1,id FROM soho_list_workspace_users($2,$3) WHERE id=ANY($4::uuid[]) ON CONFLICT DO NOTHING", [inserted.rows[0].id, tenant.scope.organisationId, tenant.scope.workspaceId, ids]); return inserted.rows[0]; }); response.status(201).json({ data: row, internalOnly: true }); } catch (error) { next(error); }
+});
+
+app.get("/api/v1/cliq/channels", authenticate, requireTenant, async (request, response, next) => {
+  try { const tenant = request.tenant!; const rows = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(`SELECT c.id::text,c.name,c.topic,c.created_at AS "createdAt" FROM cliq_channels c JOIN cliq_channel_members m ON m.channel_id=c.id WHERE c.organisation_id=$1 AND c.workspace_id=$2 AND m.user_id=$3 AND c.archived_at IS NULL ORDER BY c.name`, [tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.userId])).rows); response.json({ data: rows, internalOnly: true }); } catch (error) { next(error); }
+});
+
+app.post("/api/v1/cliq/channels/:id/messages", authenticate, requireTenant, async (request, response, next) => {
+  try { const tenant = request.tenant!; assertPermission(ROLE_PERMISSIONS[tenant.membership.role], "cliq:create"); const channelId = z.string().uuid().parse(request.params.id); const input = z.object({ text: z.string().trim().min(1).max(10000), threadParentId: z.string().uuid().optional() }).parse(request.body); const row = await withTenant(tenant.membership, tenant.scope, async ({ client }) => { const member = await client.query("SELECT 1 FROM cliq_channel_members WHERE channel_id=$1 AND user_id=$2", [channelId, tenant.membership.userId]); if (!member.rowCount) throw Object.assign(new Error("You are not a member of this channel."), { statusCode: 403, code: "FORBIDDEN_CHANNEL" }); const result = await client.query(`INSERT INTO cliq_messages(channel_id,sender_user_id,thread_parent_id,text) VALUES ($1,$2,$3,$4) RETURNING id::text,channel_id AS "channelId",sender_user_id AS "senderUserId",text,created_at AS "createdAt"`, [channelId, tenant.membership.userId, input.threadParentId ?? null, input.text]); return result.rows[0]; }); response.status(201).json({ data: row, internalOnly: true }); } catch (error) { next(error); }
+});
+
+app.get("/api/v1/cliq/channels/:id/messages", authenticate, requireTenant, async (request, response, next) => {
+  try { const tenant = request.tenant!; const channelId = z.string().uuid().parse(request.params.id); const rows = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(`SELECT m.id::text,m.channel_id AS "channelId",m.sender_user_id AS "senderUserId",m.thread_parent_id AS "threadParentId",m.text,m.created_at AS "createdAt" FROM cliq_messages m JOIN cliq_channel_members cm ON cm.channel_id=m.channel_id WHERE m.channel_id=$1 AND cm.user_id=$2 ORDER BY m.created_at ASC LIMIT 500`, [channelId, tenant.membership.userId])).rows); response.json({ data: rows, internalOnly: true }); } catch (error) { next(error); }
+});
 
 app.get("/api/v1/records", authenticate, requireTenant, async (request, response, next) => {
   try {

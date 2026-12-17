@@ -4,6 +4,7 @@ import jwt, { type JwtPayload } from "jsonwebtoken";
 import { z } from "zod";
 import { findMembership, pool } from "./db.js";
 import { assertScope, type AuthMembership, type RequestedScope } from "./authz.js";
+import { verifyTotp } from "./mfa.js";
 
 const COOKIE_NAME = "soho_session";
 const JWT_ISSUER = "soho-one";
@@ -13,7 +14,7 @@ const secret = () => {
   if (!value || value.length < 32) throw Object.assign(new Error("JWT_SECRET must contain at least 32 characters."), { statusCode: 500, code: "MISCONFIGURED_SECRET" });
   return value;
 };
-const loginSchema = z.object({ email: z.string().email().max(320), password: z.string().min(1).max(256) });
+const loginSchema = z.object({ email: z.string().email().max(320), password: z.string().min(1).max(256), otp: z.string().regex(/^\d{6}$/).optional() });
 const uuidSchema = z.string().uuid();
 
 declare global {
@@ -68,10 +69,11 @@ export async function requireTenant(request: Request, response: Response, next: 
 
 export async function login(input: unknown): Promise<{ user: { id: string; email: string; name: string }; token: string; expiresAt: Date }> {
   const credentials = loginSchema.parse(input);
-  const result = await pool.query<{ id: string; email: string; name: string; password_hash: string; active: boolean }>("SELECT * FROM soho_login_user($1)", [credentials.email.toLowerCase()]);
+  const result = await pool.query<{ id: string; email: string; name: string; password_hash: string; active: boolean; mfa_enabled: boolean; mfa_secret: string | null }>("SELECT * FROM soho_login_user($1)", [credentials.email.toLowerCase()]);
   const user = result.rows[0];
   const passwordOk = user ? await bcrypt.compare(credentials.password, user.password_hash) : await bcrypt.compare(credentials.password, "$2a$12$invalidinvalidinvalidinvalidinvalidinvalidinvalidinvalidinvalid").catch(() => false);
   if (!user?.active || !passwordOk) throw Object.assign(new Error("Email or password is incorrect."), { statusCode: 401, code: "INVALID_CREDENTIALS" });
+  if (user.mfa_enabled && (!credentials.otp || !user.mfa_secret || !verifyTotp(user.mfa_secret, credentials.otp))) throw Object.assign(new Error("A valid authenticator code is required."), { statusCode: 401, code: "MFA_REQUIRED" });
   const jti = crypto.randomUUID();
   const expiresAt = new Date(Date.now() + 12 * 60 * 60 * 1000);
   const token = jwt.sign({}, secret(), { subject: user.id, jwtid: jti, issuer: JWT_ISSUER, audience: JWT_AUDIENCE, algorithm: "HS256", expiresIn: "12h" });

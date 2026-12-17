@@ -9,6 +9,7 @@
     "db:prepare": "node dist/prepare-db.js",
     "db:migrate": "node dist/migrate.js",
     "bootstrap": "node dist/bootstrap.js",
+    "user:reset-password": "node dist/reset-password.js",
     "seed:demo": "node dist/seed-demo.js",
     "build": "tsc -p tsconfig.json",
     "test": "vitest run",

@@ -29,7 +29,7 @@ export async function withTransaction<T>(callback: (client: PoolClient) => Promi
 
 export async function withTenant<T>(membership: AuthMembership, scope: RequestedScope, callback: (context: TenantDb) => Promise<T>, isolation?: "READ COMMITTED" | "SERIALIZABLE"): Promise<T> {
   return withTransaction(async client => {
-    await client.query("SELECT set_config('app.organisation_id', $1, true), set_config('app.workspace_id', $2, true)", [scope.organisationId, scope.workspaceId]);
+    await client.query("SELECT set_config('app.organisation_id', $1, true), set_config('app.workspace_id', $2, true), set_config('app.user_id', $3, true)", [scope.organisationId, scope.workspaceId, membership.userId]);
     if (scope.branchId) await client.query("SELECT set_config('app.branch_id', $1, true)", [scope.branchId]);
     return callback({ client, membership, scope });
   }, isolation);

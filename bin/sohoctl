@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+case "${1:-}" in
+ user) [[ "${2:-}" == reset-password ]] || { echo 'Usage: sohoctl user reset-password' >&2; exit 2; }; exec docker compose run --rm --no-deps -e SOHO_ALLOW_SUDO=true api node apps/api/dist/reset-password.js ;;
+ *) echo 'Usage: sohoctl user reset-password' >&2; exit 2;;
+esac

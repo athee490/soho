@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+case "${1:-status}" in
+ status) bash "$root/infra/installer/preflight.sh" --json || true; bash "$root/infra/installer/install-state.sh" status ;;
+ doctor) bash "$root/infra/installer/preflight.sh" --json || true; bash "$root/infra/installer/install-state.sh" status; if command -v docker >/dev/null && docker compose version >/dev/null 2>&1; then docker compose ps; else echo 'DOCTOR-DOCKER unavailable: install Docker Engine and Compose v2.'; fi; ;;
+ backup) case "${2:-list}" in list) find "${SOHO_BACKUP_ROOT:-./backups}" -maxdepth 1 -type f -name '*.tar.gz' -printf '%TY-%Tm-%Td %TH:%TM %p\n' 2>/dev/null | sort -r || true;; verify) bash "$root/infra/backup/verify.sh" "${3:?backup archive required}";; *) echo 'Usage: soho backup {list|verify ARCHIVE}' >&2; exit 2;; esac;;
+ logs) service=${3:-api}; command -v docker >/dev/null && docker compose logs --tail=200 "$service" || echo "LOGS-DOCKER unavailable for service $service";;
+ *) echo 'Usage: soho {status|doctor|backup|logs}' >&2; exit 2;;
+esac
