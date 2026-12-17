@@ -11,7 +11,7 @@ This roadmap sequences the 61-page Product & Engineering Master Specification (v
 - Close one task at a time only after code, migration, authorization, tests, docs and required evidence are present. Cross-task dependencies may be prepared, but do not mark dependent work closed early.
 - Baseline preview uses explicitly synthetic demo data. It is not the production deployment.
 
-**Current progress:** **Stage 2/8, 15/32 Stage 2 tasks, 15/170 tasks overall.** `ID-001` through `ID-014` and `ID-021` are complete. `ID-022`, offline recovery and administrator reset, is next.
+**Current progress:** **Stage 2/8, 17/32 Stage 2 tasks, 17/170 tasks overall.** `ID-001` through `ID-014` and `ID-021` through `ID-023` are complete. `PL-001`, refactor `App.tsx` into route and shell boundaries, is next.
 
 ## Delivery stages
 
@@ -111,7 +111,7 @@ ASVS mapping, external penetration test/retest, privacy lifecycle, load/soak and
 | 2 | `ID-014` | P0 | Audit security events | **Complete** — sanitized login/password/MFA/member/invitation/domain/export/deletion/owner events, append-only tenant-scoped records, authorized search/export, PostgreSQL acceptance and permission-gated UI verified; see [`2026-12-audit-security-events-id-014.md`](implementation/2026-12-audit-security-events-id-014.md) |
 | 2 | `ID-021` | P0 | Local-only authentication provider | **Complete** — local-only provider guard, normalized email lookup, disabled-account/session rejection, and offline PostgreSQL/API acceptance verified; see [`2026-12-local-only-auth-provider-id-021.md`](implementation/2026-12-local-only-auth-provider-id-021.md) |
 | 2 | `ID-022` | P0 | Offline recovery and administrator reset | **Complete** — single-use hashed recovery, generic no-store responses, root-only audited host reset, session revocation and disabled-account preservation verified; see [`2026-12-offline-password-recovery-id-022.md`](implementation/2026-12-offline-password-recovery-id-022.md) |
-| 2 | `ID-023` | P0 | QR member invitation lifecycle | Implementation/evidence not yet verified against acceptance criteria |
+| 2 | `ID-023` | P0 | QR member invitation lifecycle | **Complete** — 256-bit digest-only tokens, one-time atomic claim and tenant/scope binding, local QR, lifecycle expiry/revocation, rollback and permission boundaries verified; see [`2026-12-qr-invitation-lifecycle-id-023.md`](implementation/2026-12-qr-invitation-lifecycle-id-023.md) |
 | 2 | `PL-001` | P1 | Refactor App.tsx into route and shell boundaries | Implementation/evidence not yet verified against acceptance criteria |
 | 2 | `PL-002` | P1 | Create reusable design system | Implementation/evidence not yet verified against acceptance criteria |
 | 2 | `PL-003` | P0 | Server-only production mode | Implementation/evidence not yet verified against acceptance criteria |

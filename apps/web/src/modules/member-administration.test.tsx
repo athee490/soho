@@ -34,6 +34,7 @@ describe("invitation QR lifecycle", () => {
       notice={{ shortUrl: "https://soho.example.test/invite/claim#token=private-token", expiresAt, warning: "Share privately.", email: invitation.email, role: invitation.role, branchIds: invitation.branchIds, maxUses: 1, status: "pending", uses: 0 }}
       workspaceName="Main workspace"
       branches={branches}
+      now={Date.parse("2026-12-17T00:00:00.000Z")}
       onCopy={vi.fn()}
       onDismiss={vi.fn()}
     />);
@@ -51,8 +52,24 @@ describe("invitation QR lifecycle", () => {
     expect(markup).toContain("<svg");
   });
 
+  it("hides the expired one-time QR and bearer URL", () => {
+    const markup = renderToStaticMarkup(<InvitationTokenPreview
+      notice={{ shortUrl: "https://soho.example.test/invite/claim#token=expired-private-token", expiresAt, warning: "Share privately.", email: invitation.email, role: invitation.role, branchIds: invitation.branchIds, maxUses: 1, status: "pending", uses: 0 }}
+      workspaceName="Main workspace"
+      branches={branches}
+      now={Date.parse("2026-12-19T00:00:00.000Z")}
+      onCopy={vi.fn()}
+      onDismiss={vi.fn()}
+    />);
+    expect(markup).toContain("Status</dt><dd>Expired");
+    expect(markup).toContain("Create a new invitation");
+    expect(markup).not.toContain("expired-private-token");
+    expect(markup).not.toContain("<svg");
+    expect(markup).not.toContain("Copy invitation link");
+  });
+
   it("shows lifecycle scope, status, use count, expiry, and only pending resend/revoke actions", () => {
-    const pendingMarkup = renderToStaticMarkup(<InvitationLifecycleEntry item={invitation} branches={branches} busy={false} onResend={vi.fn()} onRevoke={vi.fn()} />);
+    const pendingMarkup = renderToStaticMarkup(<InvitationLifecycleEntry item={invitation} branches={branches} busy={false} now={Date.parse("2026-12-17T00:00:00.000Z")} onResend={vi.fn()} onRevoke={vi.fn()} />);
     expect(pendingMarkup).toContain("Bengaluru HQ");
     expect(pendingMarkup).toContain("Pending");
     expect(pendingMarkup).toContain("0 of 1");
@@ -64,5 +81,10 @@ describe("invitation QR lifecycle", () => {
     expect(claimedMarkup).toContain("Claimed");
     expect(claimedMarkup).not.toContain("Resend");
     expect(claimedMarkup).not.toContain("Revoke");
+
+    const expiredMarkup = renderToStaticMarkup(<InvitationLifecycleEntry item={invitation} branches={branches} busy={false} now={Date.parse("2026-12-19T00:00:00.000Z")} onResend={vi.fn()} onRevoke={vi.fn()} />);
+    expect(expiredMarkup).toContain("Expired");
+    expect(expiredMarkup).not.toContain("Resend");
+    expect(expiredMarkup).not.toContain("Revoke");
   });
 });

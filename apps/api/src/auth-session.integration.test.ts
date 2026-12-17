@@ -18,6 +18,7 @@ const apiDirectory = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const pool = testDatabaseUrl ? new Pool({ connectionString: testDatabaseUrl, max: 5 }) : undefined;
 const jwtSecret = "soho-test-jwt-secret-with-over-32-characters-00000000";
 const primaryHost = "primary.example.test";
+const crossOrgHost = "cross-org.example.test";
 let lockClient: PoolClient | undefined;
 let apiProcess: ReturnType<typeof spawn> | undefined;
 let apiOutput = "";
@@ -151,7 +152,7 @@ async function startApi(): Promise<void> {
       JWT_SECRET: jwtSecret,
       SOHO_MFA_ENCRYPTION_KEY: "b".repeat(64),
       PORT: String(apiPort),
-      APP_ORIGINS: `https://${primaryHost}`,
+      APP_ORIGINS: `https://${primaryHost},https://${crossOrgHost}`,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -834,6 +835,13 @@ describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery",
     expect(wrongEmail.headers["cache-control"]).toBe("no-store, private");
     const roleTamper = await httpJson("/api/v1/invitations/claim", { ...registration, role: "admin" });
     expect(roleTamper.status).toBe(400);
+    const alteredToken = `${token[0] === "A" ? "B" : "A"}${token.slice(1)}`;
+    const alteredClaim = await httpJson("/api/v1/invitations/claim", { ...registration, token: alteredToken });
+    expect(alteredClaim.status).toBe(409);
+    const otherOrganisation = await pool!.query<{ id: string }>("INSERT INTO organisations(name,slug) VALUES('ID-023 Cross-Org','id023-cross-org-' || replace(gen_random_uuid()::text,'-','')) RETURNING id::text");
+    await pool!.query("INSERT INTO deployment_domains(organisation_id,hostname,is_primary,verified_at) VALUES($1,$2,false,now())", [otherOrganisation.rows[0]!.id, crossOrgHost]);
+    const crossOrgClaim = await httpJson("/api/v1/invitations/claim", registration, {}, true, { host: crossOrgHost, origin: `https://${crossOrgHost}` });
+    expect(crossOrgClaim.status).toBe(409);
     const wrongHost = await httpJson("/api/v1/invitations/claim", registration, {}, true, { host: "unverified.example.test" });
     expect(wrongHost.status).not.toBe(201);
     const untouched = await pool!.query<{ uses: number }>("SELECT uses FROM invitations WHERE id=$1", [invitationId]);
@@ -863,8 +871,38 @@ describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery",
     expect(signedIn.data.memberships).toContainEqual(expect.objectContaining({ organisationId: workspace.organisationId, workspaceId: workspace.workspaceId, role: "employee", branchIds: [branchId] }));
     const deniedBranch = await httpJson("/api/v1/modules", undefined, signedIn.cookies, true, { ...tenantHeaders(signedIn), "x-branch-id": otherBranch.rows[0]!.id });
     expect(deniedBranch.status).toBe(403);
+    const deniedMemberAdministration = await httpJson("/api/v1/admin/members", undefined, signedIn.cookies, true, tenantHeaders(signedIn));
+    expect(deniedMemberAdministration.status).toBe(403);
 
     const reauth = { currentPassword: "Valid-Test-Password-42!", otp: totpCode(secret) };
+    const rollbackEmail = "atomic-rollback@example.test";
+    const rollbackInvite = await httpJson("/api/v1/invitations", { ...reauth, email: rollbackEmail, role: "employee", branchIds: [branchId], expiresInHours: 24 }, session.cookies, true, headers);
+    expect(rollbackInvite.status, JSON.stringify(rollbackInvite.data)).toBe(201);
+    const rollbackId = rollbackInvite.data.data.id as string;
+    await pool!.query("CREATE FUNCTION public.soho_id023_fail_invitation_consume() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'ID023_TEST_CONSUME_FAILURE'; END; $$");
+    await pool!.query("CREATE TRIGGER soho_id023_fail_invitation_consume BEFORE UPDATE ON invitations FOR EACH ROW EXECUTE FUNCTION public.soho_id023_fail_invitation_consume()");
+    let failedClaim: HttpResult;
+    try {
+      failedClaim = await httpJson("/api/v1/invitations/claim", { token: rollbackInvite.data.data.token, email: rollbackEmail, name: "Rollback Member", password: "Rollback-Member-Password-42!" });
+    } finally {
+      await pool!.query("DROP TRIGGER soho_id023_fail_invitation_consume ON invitations");
+      await pool!.query("DROP FUNCTION public.soho_id023_fail_invitation_consume()");
+    }
+    expect(failedClaim!.status).toBe(409);
+    const rolledBackUser = await pool!.query("SELECT id FROM users WHERE email=$1", [rollbackEmail]);
+    expect(rolledBackUser.rowCount).toBe(0);
+    const rolledBackUses = await pool!.query<{ uses: number }>("SELECT uses FROM invitations WHERE id=$1", [rollbackId]);
+    expect(rolledBackUses.rows[0]!.uses).toBe(0);
+    const rollbackEvents = await pool!.query<{ action: string }>("SELECT action FROM audit_events WHERE record_id=$1 ORDER BY occurred_at", [rollbackId]);
+    expect(rollbackEvents.rows.map(row => row.action)).toEqual(["invited"]);
+    const unrestrictedEmail = "unrestricted-claim@example.test";
+    const unrestrictedInvite = await httpJson("/api/v1/invitations", { ...reauth, role: "viewer", branchIds: [], expiresInHours: 24 }, session.cookies, true, headers);
+    expect(unrestrictedInvite.status, JSON.stringify(unrestrictedInvite.data)).toBe(201);
+    expect(unrestrictedInvite.data.data.email).toBeNull();
+    const unrestrictedClaim = await httpJson("/api/v1/invitations/claim", { token: unrestrictedInvite.data.data.token, email: unrestrictedEmail, name: "Unrestricted Member", password: "Unrestricted-Member-Password-42!" });
+    expect(unrestrictedClaim.status, JSON.stringify(unrestrictedClaim.data)).toBe(201);
+    const unrestrictedMembership = await pool!.query<{ role: string; branch_ids: string[] }>("SELECT role,branch_ids FROM memberships WHERE user_id=(SELECT id FROM users WHERE email=$1) AND organisation_id=$2 AND workspace_id=$3", [unrestrictedEmail, workspace.organisationId, workspace.workspaceId]);
+    expect(unrestrictedMembership.rows).toEqual([{ role: "viewer", branch_ids: [] }]);
     const expiredInvite = await httpJson("/api/v1/invitations", { ...reauth, email: "expired-claim@example.test", role: "employee", branchIds: [branchId], expiresInHours: 1 }, session.cookies, true, headers);
     expect(expiredInvite.status, JSON.stringify(expiredInvite.data)).toBe(201);
     await pool!.query("UPDATE invitations SET expires_at=now()-interval '1 minute' WHERE id=$1", [expiredInvite.data.data.id]);

@@ -15,6 +15,7 @@ export function MemberAdministration({ scope, serverMode }: { scope: ApiScope | 
   const [workspaces, setWorkspaces] = useState<WorkspaceScope[]>([]);
   const [scopeAssignments, setScopeAssignments] = useState<ScopeAssignment[]>([]);
   const [invitations, setInvitations] = useState<MemberInvitation[]>([]);
+  const [invitationNow, setInvitationNow] = useState(() => Date.now());
   const [viewerRole, setViewerRole] = useState<string>("");
   const [viewerBranches, setViewerBranches] = useState<string[]>([]);
   const [detail, setDetail] = useState<MemberDetail | null>(null);
@@ -80,6 +81,11 @@ export function MemberAdministration({ scope, serverMode }: { scope: ApiScope | 
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, [serverMode, scope?.organisationId, scope?.workspaceId]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setInvitationNow(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   async function reload() {
     if (!scope) return;
@@ -194,7 +200,7 @@ export function MemberAdministration({ scope, serverMode }: { scope: ApiScope | 
     </div>
     {error && <p role="alert" style={{ ...panelStyle, color: "#9b1c1c", borderColor: "#e6b3b3" }}>{error}</p>}
     {message && <p role="status" style={{ ...panelStyle, color: "#205b38" }}>{message}</p>}
-    {tokenNotice && <InvitationTokenPreview notice={tokenNotice} workspaceName={workspace?.name ?? "Current workspace"} branches={workspace?.branches ?? []} onCopy={() => void copyInvitationLink()} onDismiss={() => setTokenNotice(null)} />}
+    {tokenNotice && <InvitationTokenPreview notice={tokenNotice} workspaceName={workspace?.name ?? "Current workspace"} branches={workspace?.branches ?? []} now={invitationNow} onCopy={() => void copyInvitationLink()} onDismiss={() => setTokenNotice(null)} />}
     {canManageScopes && <>
       <div style={panelStyle}>
         <h3 style={{ marginTop: 0 }}>Reusable workspace and branch scopes</h3>
@@ -285,7 +291,7 @@ export function MemberAdministration({ scope, serverMode }: { scope: ApiScope | 
     <div style={panelStyle}>
       <h3 style={{ marginTop: 0 }}>Invitations</h3>
       <p>Workspace: {workspace?.name ?? "Current workspace"}</p>
-      {invitations.length === 0 ? <p>No invitations in this workspace.</p> : <div className="panel-list">{invitations.map(item => <InvitationLifecycleEntry key={item.id} item={item} branches={workspace?.branches ?? []} busy={busy || !currentPassword} onResend={() => void resendInvitation(item)} onRevoke={() => { if (window.confirm("Revoke this bearer invitation? The link and QR will stop working.")) void runAction(auth => apiClient.revokeInvitation(item.id, auth, scope), "Invitation revoked."); }} />)}</div>}
+      {invitations.length === 0 ? <p>No invitations in this workspace.</p> : <div className="panel-list">{invitations.map(item => <InvitationLifecycleEntry key={item.id} item={item} branches={workspace?.branches ?? []} busy={busy || !currentPassword} now={invitationNow} onResend={() => void resendInvitation(item)} onRevoke={() => { if (window.confirm("Revoke this bearer invitation? The link and QR will stop working.")) void runAction(auth => apiClient.revokeInvitation(item.id, auth, scope), "Invitation revoked."); }} />)}</div>}
     </div>
   </div>;
 }
@@ -294,24 +300,29 @@ export function LocalInvitationQr({ value }: { value: string }) {
   return <QRCodeSVG value={value} size={256} level="H" includeMargin title="Locally generated one-time invitation QR code" style={{ width: "100%", height: "auto" }} />;
 }
 
-export function InvitationTokenPreview({ notice, workspaceName, branches, onCopy, onDismiss }: { notice: TokenNotice; workspaceName: string; branches: { id: string; name: string }[]; onCopy: () => void; onDismiss: () => void }) {
+export function InvitationTokenPreview({ notice, workspaceName, branches, now = Date.now(), onCopy, onDismiss }: { notice: TokenNotice; workspaceName: string; branches: { id: string; name: string }[]; now?: number; onCopy: () => void; onDismiss: () => void }) {
+  const expired = new Date(notice.expiresAt).getTime() <= now;
   return <div role="status" style={{ ...panelStyle, borderColor: "#d39a33", background: "#fff9e9" }}>
     <strong>Invitation preview — QR and copyable link, shown once</strong>
     <p>{notice.warning}</p>
     <p>The QR and link are bearer credentials. Anyone holding them can claim this invitation; share them privately.</p>
-    <dl><div><dt>Status</dt><dd>Pending</dd></div><div><dt>Invited email</dt><dd>{notice.email ?? "Not restricted to a specific email"}</dd></div><div><dt>Role</dt><dd>{roleLabels[notice.role as AssignableRole] ?? notice.role}</dd></div><div><dt>Workspace</dt><dd>{workspaceName}</dd></div><div><dt>Branch scope</dt><dd>{branchScopeLabel(notice.branchIds, branches)}</dd></div><div><dt>Uses</dt><dd>{notice.uses} of {notice.maxUses} (single-use)</dd></div><div><dt>Expires</dt><dd><time dateTime={notice.expiresAt}>{formatInvitationDate(notice.expiresAt)}</time></dd></div></dl>
-    <div style={{ width: 280, maxWidth: "100%", padding: 10, background: "#fff", border: "1px solid #e8d5ae", borderRadius: 6 }}><LocalInvitationQr value={notice.shortUrl} /></div>
-    <code style={{ display: "block", overflowWrap: "anywhere", padding: 10, marginTop: 10, background: "#fff", border: "1px solid #e8d5ae", borderRadius: 6 }}>{notice.shortUrl}</code>
-    <button type="button" className="button" style={{ marginTop: 10 }} onClick={onCopy}>Copy invitation link</button><button type="button" className="button" style={{ marginTop: 10, marginLeft: 8 }} onClick={onDismiss}>Dismiss</button>
+    <dl><div><dt>Status</dt><dd>{expired ? "Expired" : "Pending"}</dd></div><div><dt>Invited email</dt><dd>{notice.email ?? "Not restricted to a specific email"}</dd></div><div><dt>Role</dt><dd>{roleLabels[notice.role as AssignableRole] ?? notice.role}</dd></div><div><dt>Workspace</dt><dd>{workspaceName}</dd></div><div><dt>Branch scope</dt><dd>{branchScopeLabel(notice.branchIds, branches)}</dd></div><div><dt>Uses</dt><dd>{notice.uses} of {notice.maxUses} (single-use)</dd></div><div><dt>Expires</dt><dd><time dateTime={notice.expiresAt}>{formatInvitationDate(notice.expiresAt)}</time></dd></div></dl>
+    {expired ? <p>This invitation has expired. Create a new invitation to share a working link.</p> : <>
+      <div style={{ width: 280, maxWidth: "100%", padding: 10, background: "#fff", border: "1px solid #e8d5ae", borderRadius: 6 }}><LocalInvitationQr value={notice.shortUrl} /></div>
+      <code style={{ display: "block", overflowWrap: "anywhere", padding: 10, marginTop: 10, background: "#fff", border: "1px solid #e8d5ae", borderRadius: 6 }}>{notice.shortUrl}</code>
+      <button type="button" className="button" style={{ marginTop: 10 }} onClick={onCopy}>Copy invitation link</button>
+    </>}
+    <button type="button" className="button" style={{ marginTop: 10, marginLeft: 8 }} onClick={onDismiss}>Dismiss</button>
   </div>;
 }
 
-export function InvitationLifecycleEntry({ item, branches, busy, onResend, onRevoke }: { item: MemberInvitation; branches: { id: string; name: string }[]; busy: boolean; onResend: () => void; onRevoke: () => void }) {
-  const status = { pending: "Pending", claimed: "Claimed", expired: "Expired", revoked: "Revoked" }[item.status];
+export function InvitationLifecycleEntry({ item, branches, busy, now = Date.now(), onResend, onRevoke }: { item: MemberInvitation; branches: { id: string; name: string }[]; busy: boolean; now?: number; onResend: () => void; onRevoke: () => void }) {
+  const effectiveStatus = item.status === "pending" && new Date(item.expiresAt).getTime() <= now ? "expired" : item.status;
+  const status = { pending: "Pending", claimed: "Claimed", expired: "Expired", revoked: "Revoked" }[effectiveStatus];
   return <div style={{ borderTop: "1px solid #e0e6ee", padding: "12px 0" }}>
     <strong>{item.email || "Email not specified"}</strong>
     <dl><div><dt>Role</dt><dd>{roleLabels[item.role as AssignableRole] ?? item.role}</dd></div><div><dt>Branch scope</dt><dd>{branchScopeLabel(item.branchIds, branches)}</dd></div><div><dt>Status</dt><dd>{status}</dd></div><div><dt>Uses</dt><dd>{item.uses} of {item.maxUses}</dd></div><div><dt>Expires</dt><dd><time dateTime={item.expiresAt}>{formatInvitationDate(item.expiresAt)}</time></dd></div></dl>
-    {item.status === "pending" && <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}><button type="button" className="button" disabled={busy} onClick={onResend}>Resend (rotate link; new 72-hour expiry)</button><button type="button" className="button danger" disabled={busy} onClick={onRevoke}>Revoke</button></div>}
+    {effectiveStatus === "pending" && <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}><button type="button" className="button" disabled={busy} onClick={onResend}>Resend (rotate link; new 72-hour expiry)</button><button type="button" className="button danger" disabled={busy} onClick={onRevoke}>Revoke</button></div>}
   </div>;
 }
 
