@@ -9,6 +9,8 @@ export type ApiTokenInfo = { id: string; name: string; tokenPrefix: string; crea
 export type ApiScope = { organisationId: string; workspaceId: string; branchId?: string };
 export type ApiRecord = { id: string; module: ModuleKey; entity: string; recordKey?: string | null; data: Record<string, unknown>; version: number; createdAt: string; updatedAt: string; branchId?: string | null };
 export type CursorPage<T> = { data: T[]; nextCursor: string | null; limit: number };
+export type AuditEvent = { id: string; actorUserId: string | null; action: string; module: string; entity: string; recordId: string | null; summary: string; occurredAt: string };
+export type AuditFilters = { q?: string; action?: string; module?: string; entity?: string; cursor?: string };
 export type MemberSummary = { userId: string; email: string; name: string; role: RoleKey; branchIds: string[]; active: boolean; lastLogin: string | null; activeSessions: number };
 export type MemberDetail = { userId: string; email: string; name: string; accountActive: boolean; isOwner: boolean; lastLogin: string | null; memberships: { workspaceId: string; workspaceName: string; role: RoleKey; branchIds: string[]; active: boolean }[]; sessions: { deviceLabel: string | null; createdAt: string; lastSeenAt: string; expiresAt: string; active: boolean }[] };
 export type WorkspaceScope = { id: string; name: string; branches: { id: string; name: string }[] };
@@ -64,6 +66,23 @@ async function request<T>(path: string, options: RequestInit = {}, scope?: ApiSc
   return payload as T;
 }
 
+async function downloadCsv(path: string, scope: ApiScope): Promise<Blob> {
+  const send = () => fetch(`${baseUrl}${path}`, { credentials: "include", headers: { Accept: "text/csv", "X-Organisation-Id": scope.organisationId, "X-Workspace-Id": scope.workspaceId, ...(scope.branchId ? { "X-Branch-Id": scope.branchId } : {}) } });
+  let response = await send();
+  if (response.status === 401 && await refreshAccess()) response = await send();
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({})) as { error?: { message?: string } };
+    throw new Error(payload.error?.message ?? `Request failed (${response.status}).`);
+  }
+  return response.blob();
+}
+
+function auditQuery(filters: AuditFilters): string {
+  const params = new URLSearchParams();
+  for (const key of ["q", "action", "module", "entity", "cursor"] as const) if (filters[key]) params.set(key, filters[key]!);
+  return params.toString();
+}
+
 export const apiClient = {
   login: (email: string, password: string, secondFactor?: string) => request<SessionInfo & { expiresAt: string }>("/api/v1/auth/login", { method: "POST", body: JSON.stringify({ email, password, ...(secondFactor ? /^\d{6}$/.test(secondFactor) ? { otp: secondFactor } : { recoveryCode: secondFactor } : {}) }) }),
   setupMfa: (currentPassword: string, currentOtp?: string) => request<{ data: { secret: string; issuer: string; account: string; otpauth: string }; warning: string }>("/api/v1/auth/mfa/setup", { method: "POST", body: JSON.stringify({ currentPassword, ...(currentOtp ? { currentOtp } : {}) }) }),
@@ -91,6 +110,9 @@ export const apiClient = {
   transferInventory: (data: { itemId: string; fromWarehouseId: string; toWarehouseId: string; quantity: number; reference?: string; reason: string }, scope: ApiScope) => request<{ data: ApiRecord[] }>("/api/v1/inventory/transfers", { method: "POST", body: JSON.stringify(data) }, scope),
   getSettings: (scope: ApiScope) => request<{ data: Record<string, unknown>; version: number }>("/api/v1/settings", {}, scope),
   saveSettings: (settings: Record<string, unknown>, expectedVersion: number, scope: ApiScope) => request<{ data: Record<string, unknown>; version: number }>("/api/v1/settings", { method: "PATCH", body: JSON.stringify({ settings, expectedVersion }) }, scope),
+  listAudit: (scope: ApiScope, filters: AuditFilters = {}) => request<CursorPage<AuditEvent>>(`/api/v1/audit?limit=50${auditQuery(filters) ? `&${auditQuery(filters)}` : ""}`, {}, scope),
+  exportAudit: (scope: ApiScope, filters: AuditFilters = {}) => downloadCsv(`/api/v1/audit/export${auditQuery(filters) ? `?${auditQuery(filters)}` : ""}`, scope),
+  logBusinessExport: (scope: ApiScope, module: string, rowCount: number) => request<{ success: true }>("/api/v1/exports/log", { method: "POST", body: JSON.stringify({ module, rowCount }) }, scope),
   listMembers: (q: string, scope: ApiScope) => request<{ data: MemberSummary[] }>(`/api/v1/admin/members?q=${encodeURIComponent(q)}&limit=200`, {}, scope),
   getMember: (userId: string, scope: ApiScope) => request<{ data: MemberDetail }>(`/api/v1/admin/members/${encodeURIComponent(userId)}`, {}, scope),
   listMemberScopes: (scope: ApiScope) => request<{ data: WorkspaceScope[] }>("/api/v1/admin/member-scopes", {}, scope),
@@ -182,6 +204,6 @@ export async function loadWorkspace(scope: ApiScope): Promise<DemoState> {
   };
 }
 async function requestAudit(scope: ApiScope) {
-  const payload = await request<{ data: { id: string; actorUserId: string | null; action: string; module: string; entity: string; recordId: string | null; summary: string; occurredAt: string }[] }>("/api/v1/audit?limit=50", {}, scope);
+  const payload = await apiClient.listAudit(scope);
   return payload.data.map(event => ({ id: event.id, organisationId: scope.organisationId, actor: event.actorUserId ?? "Former or unavailable user", action: event.action, entity: `${event.module} · ${event.entity}`, entityId: event.recordId ?? "—", occurredAt: event.occurredAt, summary: event.summary })) as DemoState["audit"];
 }

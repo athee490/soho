@@ -11,7 +11,7 @@ This roadmap sequences the 61-page Product & Engineering Master Specification (v
 - Close one task at a time only after code, migration, authorization, tests, docs and required evidence are present. Cross-task dependencies may be prepared, but do not mark dependent work closed early.
 - Baseline preview uses explicitly synthetic demo data. It is not the production deployment.
 
-**Current progress:** **Stage 2/8, 13/32 Stage 2 tasks, 13/170 tasks overall.** `ID-001` through `ID-013` are complete. `ID-014`, audit security events, is next.
+**Current progress:** **Stage 2/8, 14/32 Stage 2 tasks, 14/170 tasks overall.** `ID-001` through `ID-014` are complete. `ID-021`, local-only authentication provider, is next.
 
 ## Delivery stages
 
@@ -108,7 +108,7 @@ ASVS mapping, external penetration test/retest, privacy lifecycle, load/soak and
 | 2 | `ID-011` | P0 | Record-level, field-level and data masking | **Complete** — self/team row scope, recursive field masks, search-safe sensitive values, scoped CSV export, and PostgreSQL acceptance verified; see [`2026-12-record-scope-batch-03.md`](implementation/2026-12-record-scope-batch-03.md) |
 | 2 | `ID-012` | P0 | Branch/workspace permission administration | **Complete** — reusable multi-workspace branch scopes, default-deny branch access, non-impersonating role preview, cross-branch read/write/export denial, and PostgreSQL acceptance verified; see [`2026-12-branch-workspace-scope-batch-04.md`](implementation/2026-12-branch-workspace-scope-batch-04.md) |
 | 2 | `ID-013` | P1 | Session/device security center | **Complete** — coarse-IP session/device listing, new-device alert, single/all-session revocation, read-only personal API tokens, IP retention, and PostgreSQL/API/WebSocket acceptance verified; see [`2026-12-session-device-security-center-id-013.md`](implementation/2026-12-session-device-security-center-id-013.md) |
-| 2 | `ID-014` | P0 | Audit security events | Implementation/evidence not yet verified against acceptance criteria |
+| 2 | `ID-014` | P0 | Audit security events | **Complete** — sanitized login/password/MFA/member/invitation/domain/export/deletion/owner events, append-only tenant-scoped records, authorized search/export, PostgreSQL acceptance and permission-gated UI verified; see [`2026-12-audit-security-events-id-014.md`](implementation/2026-12-audit-security-events-id-014.md) |
 | 2 | `ID-021` | P0 | Local-only authentication provider | Implementation/evidence not yet verified against acceptance criteria |
 | 2 | `ID-022` | P0 | Offline recovery and administrator reset | Implementation/evidence not yet verified against acceptance criteria |
 | 2 | `ID-023` | P0 | QR member invitation lifecycle | Implementation/evidence not yet verified against acceptance criteria |
@@ -264,7 +264,7 @@ ASVS mapping, external penetration test/retest, privacy lifecycle, load/soak and
 
 ## Current first item
 
-`ID-014` is next: audit security events. `ID-013` passed session/device security, new-browser notification, session revocation, personal read-only API-token, IP-retention, and PostgreSQL/API/WebSocket acceptance checks. Its evidence record documents migration 028, the checksum, preview boundary, and single-process WebSocket test scope.
+`ID-021` is next: local-only authentication provider. `ID-014` passed tenant-scoped append-only audit, authorized search/export, secret-sanitization, domain/export/deletion event, and PostgreSQL/API/UI acceptance checks. Its evidence record documents migration 029, the checksum, preview boundary, and deployment status.
 
 
 ## Progress update — 2026-12-17

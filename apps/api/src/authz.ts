@@ -1,6 +1,6 @@
 export type RoleKey = "super_admin" | "admin" | "manager" | "accountant" | "sales" | "employee" | "support_agent" | "viewer";
 export type ModuleKey = "home" | "books" | "crm" | "people" | "inventory" | "desk" | "projects" | "cliq" | "mail" | "reports" | "calendar" | "files" | "settings";
-export type PermissionKey = `${ModuleKey}:${"read" | "create" | "update" | "delete" | "approve" | "export"}` | "people:payroll-read" | "people:payroll-create" | "people:team-read" | "people:personal-id-read" | "books:bank-read" | "books:team-read" | "crm:team-read" | "crm:secret-read" | "crm:handoff" | "crm:convert" | "settings:manage-members" | "settings:manage-domains" | "settings:manage-organisation" | "settings:manage-permissions";
+export type PermissionKey = `${ModuleKey}:${"read" | "create" | "update" | "delete" | "approve" | "export"}` | "audit:read" | "people:payroll-read" | "people:payroll-create" | "people:team-read" | "people:personal-id-read" | "books:bank-read" | "books:team-read" | "crm:team-read" | "crm:secret-read" | "crm:handoff" | "crm:convert" | "settings:manage-members" | "settings:manage-domains" | "settings:manage-organisation" | "settings:manage-permissions";
 export type AuthMembership = { userId: string; organisationId: string; workspaceId: string; branchIds: string[]; role: RoleKey; active: boolean; permissions: readonly string[] };
 export type RequestedScope = { organisationId: string; workspaceId: string; branchId?: string | undefined };
 

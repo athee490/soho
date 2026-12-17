@@ -356,10 +356,22 @@ export default function App() {
   const exportRows = (filename: string, rows: Record<string, unknown>[]) => {
     if (role === "viewer") { showToast("Exports require a role with explicit export permission."); return; }
     if (!rows.length) { showToast("There are no records to export."); return; }
-    const columns = Array.from(new Set(rows.flatMap(row => Object.keys(row))));
-    const csv = [columns.map(safeCsv).join(","), ...rows.map(row => columns.map(column => safeCsv(row[column])).join(","))].join("\r\n");
-    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
-    const anchor = document.createElement("a"); anchor.href = url; anchor.download = filename; anchor.click(); URL.revokeObjectURL(url); showToast(`${filename} downloaded.`);
+    const download = () => {
+      const columns = Array.from(new Set(rows.flatMap(row => Object.keys(row))));
+      const csv = [columns.map(safeCsv).join(","), ...rows.map(row => columns.map(column => safeCsv(row[column])).join(","))].join("\r\n");
+      const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+      const anchor = document.createElement("a"); anchor.href = url; anchor.download = filename; anchor.click(); URL.revokeObjectURL(url); showToast(`${filename} downloaded.`);
+    };
+    if (SERVER_MODE) {
+      if (!membership) { showToast("Sign in to export workspace data."); return; }
+      const prefix = filename.toLowerCase();
+      const exportModule = prefix.startsWith("books") ? "books" : prefix.startsWith("crm") ? "crm" : prefix.startsWith("people") || prefix.startsWith("soho-attendance") ? "people" : prefix.startsWith("inventory") || prefix.startsWith("stock") || prefix.startsWith("purchase-order") ? "inventory" : prefix.startsWith("desk") ? "desk" : prefix.startsWith("projects") ? "projects" : prefix.startsWith("cliq") ? "cliq" : prefix.startsWith("mail") ? "mail" : prefix.startsWith("workspace-summary") ? "reports" : undefined;
+      if (!exportModule) { showToast("This export does not have a server audit category and was not downloaded."); return; }
+      const scope: ApiScope = { organisationId: membership.organisationId, workspaceId: membership.workspaceId, ...(membership.branchIds[0] ? { branchId: membership.branchIds[0] } : {}) };
+      void apiClient.logBusinessExport(scope, exportModule, rows.length).then(download).catch(error => showToast(error instanceof Error ? error.message : "Export authorization or audit logging failed; no file was downloaded."));
+      return;
+    }
+    download();
   };
   const actions: ScreenActions = { create, patch, toast: showToast, exportRows, openCreate: (module, entity) => setDialog({ module, entity }) };
   const openQuickCreate = () => { setQuickCreateOpen(true); setNotificationsOpen(false); };

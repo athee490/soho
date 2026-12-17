@@ -363,8 +363,7 @@ describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery",
     expect(securityEvents.data.data).toContainEqual(expect.objectContaining({ eventType: "new_device_login", userAgent: "ID-003 integration browser", ipCoarse: expect.any(String) }));
     const coarseExamples = await pool!.query<{ ipv4: string; ipv4Mapped: string; ipv6: string }>("SELECT public.soho_coarsen_ip('192.0.2.44'::inet)::text AS ipv4, public.soho_coarsen_ip('::ffff:192.0.2.44'::inet)::text AS \"ipv4Mapped\", public.soho_coarsen_ip('2001:db8:abcd:1234::44'::inet)::text AS ipv6");
     expect(coarseExamples.rows[0]).toEqual({ ipv4: "192.0.2.0/24", ipv4Mapped: "192.0.2.0/24", ipv6: "2001:db8:abcd::/48" });
-    const newDeviceEventId = (await pool!.query<{ id: string }>("SELECT id FROM auth_security_events WHERE user_id=(SELECT id FROM users WHERE email='session-owner@example.test') AND event_type='new_device_login' ORDER BY occurred_at LIMIT 1")).rows[0]!.id;
-    await pool!.query("UPDATE auth_security_events SET source_ip='203.0.113.45'::inet,occurred_at=now()-interval '31 days' WHERE id=$1", [newDeviceEventId]);
+    const newDeviceEventId = (await pool!.query<{ id: string }>("INSERT INTO auth_security_events(user_id,event_type,email_digest,source_ip,user_agent,request_id,occurred_at) SELECT id,'login_success',$1,'203.0.113.45'::inet,'retention-test', $2, now()-interval '31 days' FROM users WHERE email='session-owner@example.test' RETURNING id", [digest("retention-test@example.test"), randomUUID()])).rows[0]!.id;
     expect(Number((await pool!.query("SELECT public.soho_redact_security_event_ips() AS changed")).rows[0]?.changed)).toBeGreaterThan(0);
     expect((await pool!.query<{ source_ip: string | null }>("SELECT source_ip::text AS source_ip FROM auth_security_events WHERE id=$1", [newDeviceEventId])).rows[0]?.source_ip).toBeNull();
 
@@ -576,7 +575,10 @@ describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery",
     const reset = await pool!.query<{ soho_admin_reset_mfa: boolean }>("SELECT public.soho_admin_reset_mfa($1,$2,$3)", ["session-owner@example.test", "Integration Operator", "Lost authenticator and all recovery codes; verified for test"]);
     expect(reset.rows[0]?.soho_admin_reset_mfa).toBe(true);
     const event = await pool!.query<{ event_type: string; operator_label: string; details: string; occurred_at: Date }>("SELECT event_type,operator_label,details,occurred_at FROM auth_security_events WHERE user_id=(SELECT id FROM users WHERE email='session-owner@example.test') AND event_type='mfa_admin_reset'");
-    expect(event.rows[0]).toMatchObject({ event_type: "mfa_admin_reset", operator_label: "Integration Operator", details: "Lost authenticator and all recovery codes; verified for test" });
+    expect(event.rows[0]).toMatchObject({ event_type: "mfa_admin_reset", operator_label: "Integration Operator", details: "Operator-triggered MFA reset." });
+    expect(event.rows[0]?.details).not.toContain("password=");
+    const tenantAudit = await pool!.query<{ action: string; summary: string }>("SELECT action,summary FROM audit_events WHERE action='mfa_admin_reset' AND module='identity'");
+    expect(tenantAudit.rows[0]).toMatchObject({ action: "mfa_admin_reset", summary: "MFA reset by an operator." });
     expect(event.rows[0]?.occurred_at).toBeTruthy();
   }, 30000);
 
@@ -586,6 +588,55 @@ describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery",
     expect(statuses.slice(0, 5)).toEqual([401, 401, 401, 401, 401]);
     expect(statuses[5]).toBe(429);
   }, 30000);
+
+  it("restricts tenant audit search and export, logs exports, scrubs secrets, and rejects event mutation", async () => {
+    const { session: owner } = await loginWithRequiredMfa();
+    const headers = tenantHeaders(owner);
+    const failed = await httpJson("/api/v1/auth/login", { email: "session-owner@example.test", password: "incorrect-password" });
+    expect(failed.status).toBe(401);
+    const search = await httpJson("/api/v1/audit?limit=50&q=login_failure", undefined, owner.cookies, true, headers);
+    expect(search.status, JSON.stringify(search.data)).toBe(200);
+    expect(search.headers["cache-control"]).toBe("no-store, private");
+    expect(search.data.data.some((event: any) => event.action === "login_failure")).toBe(true);
+    const domain = await httpJson("/api/v1/admin/deployment-domains", { hostname: "audit-id014.example.test" }, owner.cookies, true, headers);
+    expect(domain.status, JSON.stringify(domain.data)).toBe(201);
+    const domainAudit = await pool!.query<{ action: string; module: string; entity: string; summary: string }>("SELECT action,module,entity,summary FROM audit_events WHERE organisation_id=$1 AND workspace_id=$2 AND entity='deployment_domain' AND summary LIKE '%audit-id014.example.test%' ORDER BY occurred_at DESC LIMIT 1", [owner.data.memberships[0].organisationId, owner.data.memberships[0].workspaceId]);
+    expect(domainAudit.rows[0]).toMatchObject({ action: "created", module: "identity", entity: "deployment_domain", summary: "Registered deployment domain audit-id014.example.test" });
+    const scopedOut = await httpJson("/api/v1/audit", undefined, owner.cookies, true, { "x-organisation-id": randomUUID(), "x-workspace-id": randomUUID() });
+    expect(scopedOut.status).toBe(403);
+
+    const membership = owner.data.memberships[0];
+    await insertTestMember("audit-manager@example.test", membership.organisationId, membership.workspaceId, "manager", []);
+    const manager = await httpJson("/api/v1/auth/login", { email: "audit-manager@example.test", password: "Member-Test-Password-42!" });
+    const managerAudit = await httpJson("/api/v1/audit", undefined, manager.cookies, true, tenantHeaders(manager));
+    expect(managerAudit.status).toBe(403);
+
+    const businessExport = await httpJson("/api/v1/exports/log", { module: "books", rowCount: 3 }, owner.cookies, true, headers);
+    expect(businessExport.status, JSON.stringify(businessExport.data)).toBe(200);
+    const auditExport = await httpJson("/api/v1/audit/export?q=login_failure", undefined, owner.cookies, true, headers);
+    expect(auditExport.status).toBe(200);
+    expect(auditExport.headers["cache-control"]).toBe("no-store, private");
+    expect(auditExport.data.raw).toContain("login_failure");
+    const exports = await pool!.query<{ action: string; module: string; entity: string; summary: string }>("SELECT action,module,entity,summary FROM audit_events WHERE organisation_id=$1 AND workspace_id=$2 AND action='exported' ORDER BY occurred_at DESC LIMIT 2", [membership.organisationId, membership.workspaceId]);
+    expect(exports.rows.some(event => event.module === "books" && event.entity === "business_records" && event.summary === "Exported 3 books rows")).toBe(true);
+    expect(exports.rows.some(event => event.module === "identity" && event.entity === "audit_history")).toBe(true);
+
+    const auditId = randomUUID();
+    await pool!.query("INSERT INTO audit_events(id,organisation_id,workspace_id,actor_user_id,action,module,entity,summary,request_id) VALUES($1,$2,$3,$4,'test','identity','sanitizer','password=rawpass api_key=rawkey token=rawtoken',$5)", [auditId, membership.organisationId, membership.workspaceId, owner.data.user.id, "not-an-opaque-request-id"]);
+    const sanitized = await pool!.query<{ summary: string; request_id: string | null }>("SELECT summary,request_id FROM audit_events WHERE id=$1", [auditId]);
+    expect(sanitized.rows[0]?.summary).not.toMatch(/rawpass|rawkey|rawtoken/);
+    expect(sanitized.rows[0]?.summary).toContain("[redacted]");
+    expect(sanitized.rows[0]?.request_id).toBeNull();
+    const securityEventId = randomUUID();
+    await pool!.query("INSERT INTO auth_security_events(id,user_id,event_type,user_agent,operator_label,details,request_id) VALUES($1,$2,'mfa_admin_reset',$3,$4,$5,$6)", [securityEventId, owner.data.user.id, "Browser password=raw-pass api_key=raw-key", "Ops token=raw-token", "secret=raw-secret", randomUUID()]);
+    const sanitizedSecurity = await pool!.query<{ user_agent: string; operator_label: string; details: string }>("SELECT user_agent,operator_label,details FROM auth_security_events WHERE id=$1", [securityEventId]);
+    expect(JSON.stringify(sanitizedSecurity.rows[0])).not.toMatch(/raw-pass|raw-key|raw-token|raw-secret/);
+    expect(JSON.stringify(sanitizedSecurity.rows[0])).toContain("[redacted]");
+    await expect(pool!.query("UPDATE auth_security_events SET details='edited' WHERE id=$1", [securityEventId])).rejects.toThrow(/append-only/i);
+    await expect(pool!.query("DELETE FROM auth_security_events WHERE id=$1", [securityEventId])).rejects.toThrow(/append-only/i);
+    await expect(pool!.query("UPDATE audit_events SET summary='edited' WHERE id=$1", [auditId])).rejects.toThrow(/append-only/i);
+    await expect(pool!.query("DELETE FROM audit_events WHERE id=$1", [auditId])).rejects.toThrow(/append-only/i);
+  }, 60000);
 
   it("lists scoped member details and sessions, rotates and revokes one-use invitations, and audits every action", async () => {
     const { session, secret } = await loginWithRequiredMfa();
@@ -785,7 +836,7 @@ describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery",
     const tenant = ownerSession.data.memberships[0];
     const modules = ["home", "books", "crm", "people", "inventory", "desk", "projects", "cliq", "mail", "reports", "calendar", "files", "settings"];
     const actions = ["read", "create", "update", "delete", "approve", "export"];
-    const specialPermissions = ["people:payroll-read", "people:payroll-create", "people:team-read", "people:personal-id-read", "books:bank-read", "books:team-read", "crm:team-read", "crm:secret-read", "crm:handoff", "crm:convert", "settings:manage-members", "settings:manage-domains", "settings:manage-organisation", "settings:manage-permissions"];
+    const specialPermissions = ["audit:read", "people:payroll-read", "people:payroll-create", "people:team-read", "people:personal-id-read", "books:bank-read", "books:team-read", "crm:team-read", "crm:secret-read", "crm:handoff", "crm:convert", "settings:manage-members", "settings:manage-domains", "settings:manage-organisation", "settings:manage-permissions"];
     const catalogue = [...modules.flatMap(resource => actions.map(action => `${resource}:${action}`)), ...specialPermissions].sort();
     const roleUsers = new Map<RoleKey, string>([["super_admin", ownerId]]);
     for (const role of Object.keys(ROLE_PERMISSIONS) as RoleKey[]) {

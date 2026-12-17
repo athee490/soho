@@ -8,7 +8,7 @@ import cors from "cors";
 import helmet from "helmet";
 import { z } from "zod";
 import { allowsTenantPermission, assertTenantPermission, type ModuleKey } from "./authz.js";
-import { ACCESS_COOKIE_NAME, DEVICE_COOKIE_NAME, REFRESH_COOKIE_NAME, authenticate, clearSessionCookies, createApiToken, enforceCsrf, enforceTrustedOrigin, listApiTokens, listSecurityEvents, listSessions, login, refreshSession, requireAuth, requireTenant, revokeAllSessions, revokeApiToken, revokeCurrentSession, revokeSession, setSessionCookies, verifyAccountPassword, verifyAccountPasswordWithRecovery } from "./auth.js";
+import { ACCESS_COOKIE_NAME, DEVICE_COOKIE_NAME, REFRESH_COOKIE_NAME, authenticate, clearSessionCookies, createApiToken, enforceCsrf, enforceTrustedOrigin, listApiTokens, listSecurityEvents, listSessions, login, refreshSession, requireAuth, requireTenant, revokeAllSessions, revokeApiToken, revokeCurrentSession, revokeSession, setSessionCookies, verifyAccountPassword, verifyAccountPasswordWithRecovery, writeSecurityAudit } from "./auth.js";
 import { healthQuery, pool, withTenant } from "./db.js";
 import { calculateInvoiceTotals, canTransitionInvoice, formatMinorUnits, parseMoneyToMinor } from "@soho/contracts/business";
 import { ensureTransferAvailable, validateCreateRecord, validateStockTransfer } from "./record-rules.js";
@@ -33,11 +33,12 @@ const modules = new Set<ModuleKey>(["home", "books", "crm", "people", "inventory
 const allowedEntities: Record<string, readonly string[]> = { books: ["party", "item", "invoice", "estimate", "bill", "expense", "payment", "journal"], crm: ["lead", "contact", "account", "deal", "activity"], people: ["employee", "department", "attendance", "leaveRequest", "payrollLite"], inventory: ["item", "warehouse", "purchaseOrder", "stockMovement", "stockAdjustment", "stockTransfer"], desk: ["ticket", "comment"], projects: ["project", "milestone", "task", "timeEntry"], cliq: ["channel", "message"], mail: ["mailMessage", "attachment"], files: ["file"] };
 const recordSchema = z.object({ module: z.enum(["books", "crm", "people", "inventory", "desk", "projects", "cliq", "mail", "files"]), entity: z.string().min(1).max(80), recordKey: z.string().max(160).optional(), branchId: z.string().uuid().nullable().optional(), data: z.record(z.unknown()), expectedVersion: z.number().int().positive().optional() });
 const searchSchema = z.string().trim().min(2).max(120);
+const auditSearchSchema = z.object({ q: z.string().trim().min(1).max(120).optional(), action: z.string().trim().min(1).max(64).optional(), module: z.string().trim().min(1).max(64).optional(), entity: z.string().trim().min(1).max(80).optional() });
 const settingsSchema = z.record(z.unknown()).refine(value => Object.keys(value).length <= 100, "Too many settings fields.");
 
 app.disable("x-powered-by");
 app.set("trust proxy", process.env.TRUST_PROXY === "true" ? 1 : false);
-app.use((request, response, next) => { request.requestId = request.header("x-request-id")?.slice(0, 100) || crypto.randomUUID(); response.setHeader("X-Request-Id", request.requestId); next(); });
+app.use((request, response, next) => { request.requestId = crypto.randomUUID(); response.setHeader("X-Request-Id", request.requestId); next(); });
 app.use(helmet({ contentSecurityPolicy: { directives: { defaultSrc: ["'self'"], styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"], fontSrc: ["'self'", "https://fonts.gstatic.com", "data:"], imgSrc: ["'self'", "data:", "blob:"], scriptSrc: ["'self'"], connectSrc: ["'self'"], objectSrc: ["'none'"], frameAncestors: ["'none'"] } }, crossOriginEmbedderPolicy: false }));
 const allowedOrigins = (process.env.APP_ORIGINS ?? "http://localhost:5173,http://localhost:3000").split(",").map(value => value.trim()).filter(Boolean);
 app.use(cors({ origin: (origin, callback) => { if (!origin || allowedOrigins.includes(origin)) callback(null, true); else callback(new Error("Origin not permitted by CORS.")); }, credentials: true, methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"], allowedHeaders: ["Content-Type", "Authorization", "X-CSRF-Token", "X-Organisation-Id", "X-Workspace-Id", "X-Branch-Id", "If-Match", "X-Request-Id"] }));
@@ -97,7 +98,9 @@ app.post("/api/v1/auth/recovery/complete", recoverySourceLimiter, recoveryAccoun
     const codeHash = crypto.createHash("sha256").update(input.recoveryCode, "utf8").digest("hex");
     const emailDigest = crypto.createHash("sha256").update(email, "utf8").digest("hex");
     const passwordHash = await hashPassword(input.newPassword);
-    await pool.query("SELECT public.soho_recover_account($1,$2,$3,$4,$5,$6::inet,$7)", [email, codeHash, passwordHash, emailDigest, request.requestId ?? null, request.ip ?? null, request.get("user-agent") ?? null]);
+    const target = await pool.query<{ id: string }>("SELECT id FROM public.soho_login_user($1)", [email]);
+    const recovered = await pool.query<{ soho_recover_account: boolean }>("SELECT public.soho_recover_account($1,$2,$3,$4,$5,$6::inet,$7)", [email, codeHash, passwordHash, emailDigest, request.requestId ?? null, request.ip ?? null, request.get("user-agent") ?? null]);
+    await writeSecurityAudit(target.rows[0]?.id ?? null, recovered.rows[0]?.soho_recover_account ? "password_recovered" : "password_recovery_failed", request.requestId, request.deployment?.organisationId);
     response.status(202).json({ success: true, message: "If the offline recovery details were valid, the password was changed. You can sign in or contact the server administrator." });
   } catch (error) { next(error); }
 });
@@ -112,6 +115,7 @@ app.post("/api/v1/auth/password/change", authenticate, mfaVerificationLimiter, a
     const nextHash = await hashPassword(input.newPassword);
     const result = await pool.query<{ soho_change_account_password: boolean }>("SELECT public.soho_change_account_password($1,$2,$3,$4,$5::inet,$6)", [user.userId, expectedHash, nextHash, request.requestId ?? null, request.ip ?? null, request.get("user-agent") ?? null]);
     if (!result.rows[0]?.soho_change_account_password) throw Object.assign(new Error("The password changed concurrently; sign in again and retry."), { statusCode: 409, code: "PASSWORD_CHANGED_CONCURRENTLY" });
+    await writeSecurityAudit(user.userId, "password_changed", request.requestId);
     closeRealtimeConnectionsForUser(user.userId);
     clearSessionCookies(response);
     response.json({ success: true, message: "Password changed. All active sessions were revoked; sign in again." });
@@ -126,6 +130,7 @@ app.post("/api/v1/auth/recovery-codes", authenticate, mfaVerificationLimiter, as
     const codes = Array.from({ length: 10 }, () => crypto.randomBytes(32).toString("base64url"));
     const hashes = codes.map(code => crypto.createHash("sha256").update(code, "utf8").digest("hex"));
     await pool.query("SELECT public.soho_rotate_account_recovery_codes($1,$2::text[],$3,$4::inet,$5)", [user.userId, hashes, request.requestId ?? null, request.ip ?? null, request.get("user-agent") ?? null]);
+    await writeSecurityAudit(user.userId, "recovery_codes_rotated", request.requestId);
     response.json({ data: { codes, expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString() }, warning: "Save these offline recovery codes now. They are shown once; no email reset is available in the local-only profile." });
   } catch (error) { next(error); }
 });
@@ -133,8 +138,8 @@ app.post("/api/v1/auth/refresh", async (request, response, next) => { try { cons
 app.get("/api/v1/auth/me", authenticate, async (request, response, next) => { try { const user = requireAuth(request); const memberships = await pool.query(`SELECT organisation_id AS "organisationId", organisation_name AS "organisationName", workspace_id AS "workspaceId", workspace_name AS "workspaceName", role, branch_ids AS "branchIds" FROM soho_list_memberships($1)`, [user.userId]); const scopedMemberships = scopeMembershipsToDeployment(memberships.rows, request.deployment?.organisationId); response.json({ user: { id: user.userId, email: user.email, name: user.name }, memberships: scopedMemberships, mfaEnabled: user.mfaEnabled, mfaRequired: scopedMemberships.some((membership: { role: string }) => isMfaRequiredRole(membership.role)), mfaRequiredRoles: mfaPolicyRoles() }); } catch (error) { next(error); } });
 app.post("/api/v1/auth/logout", authenticate, async (request, response, next) => { try { await revokeCurrentSession(request, response); response.json({ success: true }); } catch (error) { next(error); } });
 app.get("/api/v1/auth/sessions", authenticate, async (request, response, next) => { try { const user = requireAuth(request); const sessions = await listSessions(user.userId); response.json({ data: sessions.map(session => ({ ...session, current: session.sessionId === user.sessionId })) }); } catch (error) { next(error); } });
-app.post("/api/v1/auth/sessions/revoke-all", authenticate, async (request, response, next) => { try { const user = requireAuth(request); const revoked = await revokeAllSessions(user.userId); clearSessionCookies(response); response.json({ success: true, revoked }); } catch (error) { next(error); } });
-app.post("/api/v1/auth/sessions/:sessionId/revoke", authenticate, async (request, response, next) => { try { const user = requireAuth(request); const sessionId = z.string().uuid().parse(request.params.sessionId); await revokeSession(user.userId, sessionId); if (sessionId === user.sessionId) clearSessionCookies(response); response.json({ success: true }); } catch (error) { next(error); } });
+app.post("/api/v1/auth/sessions/revoke-all", authenticate, async (request, response, next) => { try { const user = requireAuth(request); const revoked = await revokeAllSessions(user.userId, request.requestId); clearSessionCookies(response); response.json({ success: true, revoked }); } catch (error) { next(error); } });
+app.post("/api/v1/auth/sessions/:sessionId/revoke", authenticate, async (request, response, next) => { try { const user = requireAuth(request); const sessionId = z.string().uuid().parse(request.params.sessionId); await revokeSession(user.userId, sessionId, request.requestId); if (sessionId === user.sessionId) clearSessionCookies(response); response.json({ success: true }); } catch (error) { next(error); } });
 app.get("/api/v1/auth/security-events", authenticate, async (request, response, next) => { try { response.setHeader("Cache-Control", "no-store, private"); response.json({ data: await listSecurityEvents(requireAuth(request).userId) }); } catch (error) { next(error); } });
 app.get("/api/v1/auth/api-tokens", authenticate, async (request, response, next) => { try { response.setHeader("Cache-Control", "no-store, private"); response.json({ data: await listApiTokens(requireAuth(request).userId) }); } catch (error) { next(error); } });
 app.post("/api/v1/auth/api-tokens", authenticate, mfaVerificationLimiter, async (request, response, next) => {
@@ -145,7 +150,7 @@ app.post("/api/v1/auth/api-tokens", authenticate, mfaVerificationLimiter, async 
     const id = crypto.randomUUID(); const secretPart = crypto.randomBytes(32).toString("base64url");
     const token = `soho_pat_${id}.${secretPart}`; const tokenHash = crypto.createHash("sha256").update(secretPart).digest("hex");
     const prefix = `soho_pat_${id}.${secretPart.slice(0, 8)}`; const expiresAt = new Date(Date.now() + input.expiresInDays * 86_400_000);
-    const created = await createApiToken(user.userId, id, input.name, tokenHash, prefix, expiresAt);
+    const created = await createApiToken(user.userId, id, input.name, tokenHash, prefix, expiresAt, request.requestId);
     if (!created) throw Object.assign(new Error("Token limit reached or account is inactive."), { statusCode: 409, code: "API_TOKEN_LIMIT" });
     response.setHeader("Cache-Control", "no-store, private");
     response.status(201).json({ data: { ...created, active: true }, token, warning: "Copy this read-only API token now. It is shown once and cannot make changes." });
@@ -159,7 +164,7 @@ app.post("/api/v1/auth/api-tokens/:tokenId/revoke", authenticate, mfaVerificatio
     const user = requireAuth(request); const tokenId = z.string().uuid().parse(request.params.tokenId);
     const input = z.object({ currentPassword: z.string().min(1).max(256), otp: z.string().regex(/^\d{6}$/).optional(), recoveryCode: z.string().regex(/^[A-Za-z0-9_-]{40,60}$/).optional() }).refine(value => !(value.otp && value.recoveryCode)).parse(request.body);
     if (!await verifyAccountPasswordWithRecovery(user.userId, user.email, input.currentPassword, input.otp, input.recoveryCode)) throw Object.assign(new Error("Current password and authenticator or unused recovery code are required."), { statusCode: 401, code: "REAUTHENTICATION_FAILED" });
-    if (!await revokeApiToken(user.userId, tokenId)) throw Object.assign(new Error("API token was not found or was already revoked."), { statusCode: 404, code: "API_TOKEN_NOT_FOUND" });
+    if (!await revokeApiToken(user.userId, tokenId, request.requestId)) throw Object.assign(new Error("API token was not found or was already revoked."), { statusCode: 404, code: "API_TOKEN_NOT_FOUND" });
     response.json({ success: true });
   } catch (error) { next(error); }
 });
@@ -183,7 +188,11 @@ app.post("/api/v1/admin/deployment-domains", authenticate, requireTenant, async 
     assertTenantPermission(tenant.membership, tenant.scope, "settings:manage-domains");
     const input = z.object({ hostname: z.string().trim().min(1).max(253) }).parse(request.body);
     const challenge = issueDomainVerificationChallenge(input.hostname);
-    const row = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(`INSERT INTO deployment_domains (organisation_id,hostname,verification_token_digest,is_primary) VALUES ($1,$2,$3,false) RETURNING hostname,active,verified_at AS "verifiedAt"`, [tenant.scope.organisationId, challenge.hostname, challenge.tokenDigest])).rows[0]);
+    const row = await withTenant(tenant.membership, tenant.scope, async ({ client }) => {
+      const created = (await client.query(`INSERT INTO deployment_domains (organisation_id,hostname,verification_token_digest,is_primary) VALUES ($1,$2,$3,false) RETURNING hostname,active,verified_at AS "verifiedAt"`, [tenant.scope.organisationId, challenge.hostname, challenge.tokenDigest])).rows[0];
+      await writeAudit(client, tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.userId, "created", "identity", "deployment_domain", null, `Registered deployment domain ${challenge.hostname}`, request.requestId);
+      return created;
+    });
     response.status(201).json({ data: row, dnsChallenge: { type: "TXT", name: challenge.txtName, value: challenge.txtValue } });
   } catch (error) {
     if ((error as { code?: string }).code === "23505") { next(Object.assign(new Error("That deployment hostname is already registered."), { statusCode: 409, code: "DOMAIN_EXISTS" })); return; }
@@ -200,7 +209,11 @@ app.post("/api/v1/admin/deployment-domains/:hostname/verify", authenticate, requ
     if (!existing) throw Object.assign(new Error("Deployment domain not found."), { statusCode: 404, code: "DOMAIN_NOT_FOUND" });
     if (existing.verified_at) { response.json({ data: { hostname, verifiedAt: existing.verified_at } }); return; }
     if (!existing.verification_token_digest) throw Object.assign(new Error("This domain has no active verification challenge."), { statusCode: 409, code: "DOMAIN_CHALLENGE_MISSING" });
-    const verification = await verifyAndRecordDomainTxtChallenge(hostname, existing.verification_token_digest, resolveTxt, () => withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query<{ hostname: string; verified_at: Date }>(`UPDATE deployment_domains SET verified_at=now(),verification_token_digest=NULL WHERE organisation_id=$1 AND hostname=$2 AND verification_token_digest=$3 RETURNING hostname,verified_at`, [tenant.scope.organisationId, hostname, existing.verification_token_digest])).rows[0]));
+    const verification = await verifyAndRecordDomainTxtChallenge(hostname, existing.verification_token_digest, resolveTxt, () => withTenant(tenant.membership, tenant.scope, async ({ client }) => {
+      const verified = (await client.query<{ hostname: string; verified_at: Date }>(`UPDATE deployment_domains SET verified_at=now(),verification_token_digest=NULL WHERE organisation_id=$1 AND hostname=$2 AND verification_token_digest=$3 RETURNING hostname,verified_at`, [tenant.scope.organisationId, hostname, existing.verification_token_digest])).rows[0];
+      if (verified) await writeAudit(client, tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.userId, "verified", "identity", "deployment_domain", null, `Verified deployment domain ${hostname}`, request.requestId);
+      return verified;
+    }));
     if (!verification.txtVerified) throw Object.assign(new Error("The required DNS TXT verification record was not found."), { statusCode: 409, code: "DOMAIN_NOT_VERIFIED" });
     const verified = verification.record;
     if (!verified) throw Object.assign(new Error("The domain challenge changed during verification. Create a new challenge and retry."), { statusCode: 409, code: "DOMAIN_CHALLENGE_CHANGED" });
@@ -360,7 +373,13 @@ app.get("/api/v1/records/export", authenticate, requireTenant, async (request, r
     if (module === "people" && entity === "payrollLite" && !canReadPayroll) throw Object.assign(new Error("You do not have permission to export payroll records."), { statusCode: 403, code: "FORBIDDEN_PERMISSION" });
     const limit = z.coerce.number().int().min(1).max(10_000).catch(5_000).parse(request.query.limit);
     const scopeParameters = businessRecordVisibilityParameters(tenant.membership, requireAuth(request).email);
-    const rows = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(`SELECT id::text,module,entity,record_key AS "recordKey",branch_id::text AS "branchId",data,updated_at AS "updatedAt" FROM business_records WHERE organisation_id=$1 AND workspace_id=$2 AND module=$3 AND deleted_at IS NULL AND ($4::text IS NULL OR entity=$4) AND (branch_id IS NULL OR branch_id=ANY($5::uuid[])) AND ${businessRecordVisibilityPredicate(6)} AND ($14::boolean OR entity <> 'payrollLite') ORDER BY updated_at DESC,id DESC LIMIT $15`, [tenant.scope.organisationId, tenant.scope.workspaceId, module, entity ?? null, tenant.membership.branchIds, ...scopeParameters, canReadPayroll, limit + 1])).rows);
+    const rows = await withTenant(tenant.membership, tenant.scope, async ({ client }) => {
+      const selected = (await client.query(`SELECT id::text,module,entity,record_key AS "recordKey",branch_id::text AS "branchId",data,updated_at AS "updatedAt" FROM business_records WHERE organisation_id=$1 AND workspace_id=$2 AND module=$3 AND deleted_at IS NULL AND ($4::text IS NULL OR entity=$4) AND (branch_id IS NULL OR branch_id=ANY($5::uuid[])) AND ${businessRecordVisibilityPredicate(6)} AND ($14::boolean OR entity <> 'payrollLite') ORDER BY updated_at DESC,id DESC LIMIT $15`, [tenant.scope.organisationId, tenant.scope.workspaceId, module, entity ?? null, tenant.membership.branchIds, ...scopeParameters, canReadPayroll, limit + 1])).rows;
+      const exported = Math.min(selected.length, limit);
+      await writeAudit(client, tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.userId, "exported", module, entity ?? "business_records", null, `Exported ${exported} ${module} records`, request.requestId);
+      return selected;
+    });
+    response.setHeader("Cache-Control", "no-store, private");
     if (rows.length > limit) response.setHeader("X-Export-Truncated", "true");
     const csvRows = rows.slice(0, limit).map(row => [row.id, row.module, row.entity, row.recordKey ?? "", row.branchId ?? "", row.updatedAt, maskSensitiveData(row.data, tenant.membership.permissions)]);
     const csv = [["id", "module", "entity", "recordKey", "branchId", "updatedAt", "data"], ...csvRows].map(columns => columns.map(csvCell).join(",")).join("\r\n");
@@ -674,12 +693,44 @@ app.get("/api/v1/search", authenticate, requireTenant, async (request, response,
 app.get("/api/v1/audit", authenticate, requireTenant, async (request, response, next) => {
   try {
     const tenant = request.tenant!;
-    assertTenantPermission(tenant.membership, tenant.scope, "settings:read");
+    assertTenantPermission(tenant.membership, tenant.scope, "audit:read");
+    response.setHeader("Cache-Control", "no-store, private");
+    const input = auditSearchSchema.parse({ q: request.query.q, action: request.query.action, module: request.query.module, entity: request.query.entity });
     const limit = pageSizeSchema.parse(request.query.limit);
     const cursor = parseCursor(request.query.cursor ? String(request.query.cursor) : undefined);
-    const rows = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(`SELECT id::text, actor_user_id::text AS "actorUserId", action, module, entity, record_id::text AS "recordId", summary, request_id AS "requestId", occurred_at AS "occurredAt" FROM audit_events WHERE organisation_id=$1 AND workspace_id=$2 AND ($3::timestamptz IS NULL OR (occurred_at,id) < ($3::timestamptz,$4::uuid)) ORDER BY occurred_at DESC,id DESC LIMIT $5`, [tenant.scope.organisationId, tenant.scope.workspaceId, cursor?.updatedAt ?? null, cursor?.id ?? null, limit + 1])).rows);
+    const q = input.q ?? null;
+    const rows = await withTenant(tenant.membership, tenant.scope, async ({ client }) => (await client.query(`SELECT id::text, actor_user_id::text AS "actorUserId", action, module, entity, record_id::text AS "recordId", summary, occurred_at AS "occurredAt" FROM audit_events WHERE organisation_id=$1 AND workspace_id=$2 AND ($3::text IS NULL OR to_tsvector('simple',coalesce(action,'') || ' ' || coalesce(module,'') || ' ' || coalesce(entity,'') || ' ' || coalesce(summary,'')) @@ plainto_tsquery('simple',$3) OR concat_ws(' ',action,module,entity,summary,actor_user_id::text) ILIKE $4 ESCAPE '\\') AND ($5::text IS NULL OR action=$5) AND ($6::text IS NULL OR module=$6) AND ($7::text IS NULL OR entity=$7) AND ($8::timestamptz IS NULL OR (occurred_at,id) < ($8::timestamptz,$9::uuid)) ORDER BY occurred_at DESC,id DESC LIMIT $10`, [tenant.scope.organisationId, tenant.scope.workspaceId, q, q ? `%${escapeLike(q)}%` : null, input.action ?? null, input.module ?? null, input.entity ?? null, cursor?.updatedAt ?? null, cursor?.id ?? null, limit + 1])).rows);
     const pageRows = rows.slice(0, limit);
     response.json({ data: pageRows, nextCursor: rows.length > limit ? makeCursor(pageRows.at(-1)!.occurredAt, pageRows.at(-1)!.id) : null, limit });
+  } catch (error) { next(error); }
+});
+
+app.get("/api/v1/audit/export", authenticate, requireTenant, async (request, response, next) => {
+  try {
+    const tenant = request.tenant!;
+    assertTenantPermission(tenant.membership, tenant.scope, "audit:read");
+    const input = auditSearchSchema.parse({ q: request.query.q, action: request.query.action, module: request.query.module, entity: request.query.entity });
+    const q = input.q ?? null;
+    const result = await withTenant(tenant.membership, tenant.scope, async ({ client }) => {
+      const rows = (await client.query(`SELECT id::text, actor_user_id::text AS "actorUserId", action, module, entity, record_id::text AS "recordId", summary, occurred_at AS "occurredAt" FROM audit_events WHERE organisation_id=$1 AND workspace_id=$2 AND ($3::text IS NULL OR to_tsvector('simple',coalesce(action,'') || ' ' || coalesce(module,'') || ' ' || coalesce(entity,'') || ' ' || coalesce(summary,'')) @@ plainto_tsquery('simple',$3) OR concat_ws(' ',action,module,entity,summary,actor_user_id::text) ILIKE $4 ESCAPE '\\') AND ($5::text IS NULL OR action=$5) AND ($6::text IS NULL OR module=$6) AND ($7::text IS NULL OR entity=$7) ORDER BY occurred_at DESC,id DESC LIMIT 10000`, [tenant.scope.organisationId, tenant.scope.workspaceId, q, q ? `%${escapeLike(q)}%` : null, input.action ?? null, input.module ?? null, input.entity ?? null])).rows;
+      await writeAudit(client, tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.userId, "exported", "identity", "audit_history", null, `Exported ${rows.length} audit history entries`, request.requestId);
+      return rows;
+    });
+    const csv = [["id", "actorUserId", "action", "module", "entity", "recordId", "summary", "occurredAt"], ...result.map(row => [row.id, row.actorUserId, row.action, row.module, row.entity, row.recordId, row.summary, row.occurredAt])].map(columns => columns.map(csvCell).join(",")).join("\r\n");
+    response.setHeader("Cache-Control", "no-store, private");
+    response.status(200).type("text/csv").setHeader("Content-Disposition", 'attachment; filename="audit-history.csv"').send(csv);
+  } catch (error) { next(error); }
+});
+
+app.post("/api/v1/exports/log", authenticate, requireTenant, async (request, response, next) => {
+  try {
+    const tenant = request.tenant!;
+    const input = z.object({ module: z.enum(["books", "crm", "people", "inventory", "desk", "projects", "cliq", "mail", "reports", "calendar", "files"]), rowCount: z.number().int().min(1).max(10000) }).strict().parse(request.body);
+    assertTenantPermission(tenant.membership, tenant.scope, `${input.module}:read`);
+    assertTenantPermission(tenant.membership, tenant.scope, `${input.module}:export`);
+    await withTenant(tenant.membership, tenant.scope, async ({ client }) => writeAudit(client, tenant.scope.organisationId, tenant.scope.workspaceId, tenant.membership.userId, "exported", input.module, "business_records", null, `Exported ${input.rowCount} ${input.module} rows`, request.requestId));
+    response.setHeader("Cache-Control", "no-store, private");
+    response.json({ success: true });
   } catch (error) { next(error); }
 });
 
