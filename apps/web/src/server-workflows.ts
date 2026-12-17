@@ -1,17 +1,18 @@
 import type { DemoState, ModuleKey } from "@soho/contracts";
 import { apiClient, loadWorkspace, type ApiScope } from "./api-client";
 
-export function scopeFor(membership: { organisationId: string; workspaceId: string; branchIds: string[] } | null): ApiScope {
+export function scopeFor(membership: { organisationId: string; workspaceId: string; branchIds: string[] } | null, selectedBranchId?: string | null): ApiScope {
   if (!membership) throw new Error("No active organisation membership is selected.");
-  return { organisationId: membership.organisationId, workspaceId: membership.workspaceId, ...(membership.branchIds[0] ? { branchId: membership.branchIds[0] } : {}) };
+  const branchId = selectedBranchId === undefined ? membership.branchIds[0] : selectedBranchId;
+  return { organisationId: membership.organisationId, workspaceId: membership.workspaceId, ...(branchId ? { branchId } : {}) };
 }
 
-export async function refreshWorkspace(membership: { organisationId: string; workspaceId: string; branchIds: string[] } | null): Promise<DemoState> {
-  return loadWorkspace(scopeFor(membership));
+export async function refreshWorkspace(membership: { organisationId: string; workspaceId: string; branchIds: string[] } | null, selectedBranchId?: string | null): Promise<DemoState> {
+  return loadWorkspace(scopeFor(membership, selectedBranchId));
 }
 
-export async function persistCreate(module: ModuleKey, entity: string, values: Record<string, unknown>, membership: { organisationId: string; workspaceId: string; branchIds: string[] } | null, workspace: DemoState): Promise<string> {
-  const scope = scopeFor(membership);
+export async function persistCreate(module: ModuleKey, entity: string, values: Record<string, unknown>, membership: { organisationId: string; workspaceId: string; branchIds: string[] } | null, workspace: DemoState, selectedBranchId?: string | null): Promise<string> {
+  const scope = scopeFor(membership, selectedBranchId);
   if (module === "crm" && entity === "handoff") {
     const deal = values.deal as { id?: string } | undefined;
     if (!deal?.id) throw new Error("The selected CRM deal is unavailable.");
@@ -142,8 +143,8 @@ export async function persistCreate(module: ModuleKey, entity: string, values: R
   return `${entity} created (${response.data.id}).`;
 }
 
-export async function persistPatch(collection: string, id: string, changes: Record<string, unknown>, version: number, membership: { organisationId: string; workspaceId: string; branchIds: string[] } | null): Promise<string> {
-  const scope = scopeFor(membership);
+export async function persistPatch(collection: string, id: string, changes: Record<string, unknown>, version: number, membership: { organisationId: string; workspaceId: string; branchIds: string[] } | null, selectedBranchId?: string | null): Promise<string> {
+  const scope = scopeFor(membership, selectedBranchId);
   await apiClient.patch(id, changes, version, scope);
   return `Updated ${collection}.`;
 }

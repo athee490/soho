@@ -7,6 +7,7 @@ export default defineConfig(({ mode, command }) => {
     throw new Error("Refusing a production build without VITE_AUTH_MODE=server.");
   }
   return {
+    appType: "spa",
     plugins: [react()],
     server: {
       host: "0.0.0.0",
