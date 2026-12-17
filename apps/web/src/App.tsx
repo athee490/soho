@@ -19,6 +19,7 @@ import type { CollectionKey, ScreenActions } from "./modules/types";
 import { apiClient, loadWorkspace, type ApiScope, type Membership, type SessionInfo } from "./api-client";
 import { LoginScreen } from "./login-screen";
 import { persistCreate, persistPatch, refreshWorkspace } from "./server-workflows";
+import { NotificationsPanel, QuickCreatePanel } from "./global-actions";
 
 const SERVER_MODE = import.meta.env.VITE_AUTH_MODE === "server";
 const STORAGE_KEY = "soho-one-demo-state-v1";
@@ -57,6 +58,8 @@ export default function App() {
   const [profileOpen, setProfileOpen] = useState(false);
   const [organisationMenuOpen, setOrganisationMenuOpen] = useState(false);
   const [dialog, setDialog] = useState<{ module: ModuleKey; entity: string } | null>(null);
+  const [quickCreateOpen, setQuickCreateOpen] = useState(false);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchText, setSearchText] = useState("");
   const [toast, setToast] = useState("");
@@ -83,7 +86,7 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") { event.preventDefault(); setSearchOpen(true); setSearchText(""); }
-      if (event.key === "Escape") { setSearchOpen(false); setDialog(null); setProfileOpen(false); setMobileOpen(false); }
+      if (event.key === "Escape") { setSearchOpen(false); setDialog(null); setQuickCreateOpen(false); setNotificationsOpen(false); setProfileOpen(false); setMobileOpen(false); }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -324,7 +327,8 @@ export default function App() {
     const anchor = document.createElement("a"); anchor.href = url; anchor.download = filename; anchor.click(); URL.revokeObjectURL(url); showToast(`${filename} downloaded.`);
   };
   const actions: ScreenActions = { create, patch, toast: showToast, exportRows, openCreate: (module, entity) => setDialog({ module, entity }) };
-  const openQuickCreate = () => { const entity = active === "crm" ? "lead" : active === "people" ? "leave request" : active === "inventory" ? "item" : active === "desk" ? "ticket" : active === "projects" ? "task" : active === "cliq" ? "channel" : active === "mail" ? "compose" : "invoice"; const module = ["home", "reports", "calendar", "files", "settings"].includes(active) ? "books" : active; setDialog({ module, entity }); };
+  const openQuickCreate = () => { setQuickCreateOpen(true); setNotificationsOpen(false); };
+  const openQuickAction = (module: ModuleKey, entity: string) => setDialog({ module, entity });
 
   const searchRecords = useMemo(() => {
     const records: { module: ModuleKey; title: string; detail: string; id: string }[] = [];
@@ -365,7 +369,7 @@ export default function App() {
     </aside>
     {mobileOpen && <button aria-label="Close navigation overlay" onClick={() => setMobileOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 15, background: "rgba(12,27,48,.28)", border: 0 }} />}
     <div className="main-wrap">
-      <header className="topbar"><button className="icon-button mobile-menu" aria-label="Open navigation" onClick={() => setMobileOpen(true)}><Menu /></button><button className="search-trigger" onClick={() => { setSearchOpen(true); setSearchText(""); }}><Search /><span className="search-label">Search invoices, leads, employees, tasks…</span><span className="shortcut">⌘ K</span></button><div className="top-actions" style={{ position: "relative" }}><button className="quick-create" onClick={openQuickCreate}><Plus />Quick create</button><button className="icon-button" aria-label="Notifications" onClick={() => showToast("You are all caught up in this demo workspace.")}><Bell /><span className="notification-dot" /></button><button className="icon-button" aria-label="Organisation and workspace" aria-expanded={organisationMenuOpen} onClick={() => { if (SERVER_MODE) setOrganisationMenuOpen(value => !value); else showToast(`${orgContext.organisationName} · ${orgContext.workspaceName} · ${orgContext.role.replaceAll("_", " ")}`); }}><ShieldCheck /></button>{organisationMenuOpen && SERVER_MODE && apiSession && <div role="menu" aria-label="Your organisation workspaces" style={{ position: "absolute", top: 44, right: 0, zIndex: 40, width: 280, padding: 8, border: "1px solid #e3e8ef", borderRadius: 12, background: "white", boxShadow: "0 14px 35px rgba(15,42,90,.14)" }}>{apiSession.memberships.map((option, index) => <button key={`${option.organisationId}-${option.workspaceId}`} role="menuitem" className="panel-list-row" style={{ width: "100%", border: 0, background: "transparent", textAlign: "left", padding: 10, cursor: "pointer" }} onClick={() => { setMembership(option); setActive("home"); setOrganisationMenuOpen(false); }}><span><strong>{option.organisationName}</strong><span>{option.workspaceName} · {option.role.replaceAll("_", " ")}</span></span>{membership?.organisationId === option.organisationId && membership?.workspaceId === option.workspaceId ? <span className="tag">Current</span> : <span className="tag">Switch</span>}</button>)}</div>}</div></header>
+      <header className="topbar"><button className="icon-button mobile-menu" aria-label="Open navigation" onClick={() => setMobileOpen(true)}><Menu /></button><button className="search-trigger" onClick={() => { setSearchOpen(true); setSearchText(""); }}><Search /><span className="search-label">Search invoices, leads, employees, tasks…</span><span className="shortcut">⌘ K</span></button><div className="top-actions" style={{ position: "relative" }}><button className="quick-create" onClick={openQuickCreate}><Plus />Quick create</button><button className="icon-button" aria-label="Notifications" aria-expanded={notificationsOpen} onClick={() => { setNotificationsOpen(value => !value); setQuickCreateOpen(false); }}><Bell /><span className="notification-dot" /></button>{notificationsOpen && <NotificationsPanel data={scopedData} onClose={() => setNotificationsOpen(false)} onOpen={module => { setActive(module); setMobileOpen(false); }} />}<button className="icon-button" aria-label="Organisation and workspace" aria-expanded={organisationMenuOpen} onClick={() => { if (SERVER_MODE) setOrganisationMenuOpen(value => !value); else showToast(`${orgContext.organisationName} · ${orgContext.workspaceName} · ${orgContext.role.replaceAll("_", " ")}`); }}><ShieldCheck /></button>{organisationMenuOpen && SERVER_MODE && apiSession && <div role="menu" aria-label="Your organisation workspaces" style={{ position: "absolute", top: 44, right: 0, zIndex: 40, width: 280, padding: 8, border: "1px solid #e3e8ef", borderRadius: 12, background: "white", boxShadow: "0 14px 35px rgba(15,42,90,.14)" }}>{apiSession.memberships.map((option, index) => <button key={`${option.organisationId}-${option.workspaceId}`} role="menuitem" className="panel-list-row" style={{ width: "100%", border: 0, background: "transparent", textAlign: "left", padding: 10, cursor: "pointer" }} onClick={() => { setMembership(option); setActive("home"); setOrganisationMenuOpen(false); }}><span><strong>{option.organisationName}</strong><span>{option.workspaceName} · {option.role.replaceAll("_", " ")}</span></span>{membership?.organisationId === option.organisationId && membership?.workspaceId === option.workspaceId ? <span className="tag">Current</span> : <span className="tag">Switch</span>}</button>)}</div>}</div></header>
       <main className="content" id="main-content">{orgId !== "demo-soho-india" && !SERVER_MODE && <div className="subtle-note" style={{ marginBottom: 17 }}><ShieldCheck /><div><strong>Empty organisation demo.</strong> This workspace has no seed records. Switch back to Soho One Demo to view synthetic Indian demo data.</div></div>}
         <Suspense fallback={<div className="card" role="status" style={{ padding: 24, color: "#61738c" }}>Loading this Soho module…</div>}>
         {active === "home" && <HomeScreen data={scopedData} actions={actions} />}
@@ -385,6 +389,7 @@ export default function App() {
       </main>
     </div>
     {dialog && <RecordDialog module={dialog.module} entity={dialog.entity} data={scopedData} onClose={() => setDialog(null)} onSave={values => { create(dialog.module, dialog.entity, values); setDialog(null); }} />}
+    {quickCreateOpen && <QuickCreatePanel active={active} onClose={() => setQuickCreateOpen(false)} onOpen={openQuickAction} />}
     {searchOpen && <div className="modal-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) setSearchOpen(false); }}><section className="modal" role="dialog" aria-modal="true" aria-label="Global search" style={{ maxWidth: 620, alignSelf: "start", marginTop: "10vh", padding: 12 }}><label className="field-search" style={{ width: "100%", height: 43 }}><Search /><input autoFocus value={searchText} onChange={event => setSearchText(event.target.value)} placeholder="Search authorised workspace records…" aria-label="Search authorised workspace records" /><button className="icon-button" style={{ width: 25, height: 25 }} onClick={() => setSearchOpen(false)} aria-label="Close search"><X /></button></label><div style={{ padding: "9px 2px 4px" }}>{searchText.trim() === "" ? <div className="empty-state" style={{ padding: 22 }}>Search is scoped to your current organisation and visible modules. Try a customer, invoice, ticket or task.</div> : searchResults.length === 0 ? <div className="empty-state">No authorised records matched “{searchText}”.</div> : searchResults.map(result => <button key={`${result.module}-${result.id}`} className="panel-list-row" style={{ width: "100%", border: 0, background: "transparent", textAlign: "left", cursor: "pointer", padding: "11px 8px" }} onClick={() => { setActive(result.module); setSearchOpen(false); }}><span><strong>{result.title}</strong><span>{result.detail}</span></span><span className="tag">{moduleNames[result.module]}</span></button>)}</div><div className="project-meta" style={{ padding: "8px 8px 2px" }}>Press Esc to close · ⌘K to open</div></section></div>}
     {toast && <div className="toast" role="status">{toast}</div>}
   </div>;
