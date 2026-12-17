@@ -68,6 +68,7 @@ export default function App() {
   const [toast, setToast] = useState("");
   const acceptSession = (session: SessionInfo) => {
     setApiSession(session);
+    if (session.securityNotice) setToast(session.securityNotice);
     if (session.mfaRequired && !session.mfaEnabled) setAccountSecurityOpen(true);
     setAuthError("");
     const selected = session.memberships[0] ?? null;

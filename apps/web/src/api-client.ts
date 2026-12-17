@@ -2,7 +2,10 @@ import type { DemoState, ModuleKey, RoleKey } from "@soho/contracts";
 
 export type Membership = { organisationId: string; organisationName: string; workspaceId: string; workspaceName: string; role: RoleKey; branchIds: string[] };
 export type ApiUser = { id: string; email: string; name: string };
-export type SessionInfo = { user: ApiUser; memberships: Membership[]; mfaEnabled: boolean; mfaRequired: boolean; mfaRequiredRoles?: string[] };
+export type SessionInfo = { user: ApiUser; memberships: Membership[]; mfaEnabled: boolean; mfaRequired: boolean; mfaRequiredRoles?: string[]; securityNotice?: string | null };
+export type SecuritySessionInfo = { sessionId: string; deviceLabel: string; userAgent: string | null; ipCoarse: string | null; createdAt: string; lastSeenAt: string; expiresAt: string; idleExpiresAt: string; revokedAt: string | null; active: boolean; current: boolean };
+export type SecurityEventInfo = { id: string; eventType: string; occurredAt: string; userAgent: string | null; ipCoarse: string | null };
+export type ApiTokenInfo = { id: string; name: string; tokenPrefix: string; createdAt: string; expiresAt: string; lastUsedAt: string | null; active: boolean };
 export type ApiScope = { organisationId: string; workspaceId: string; branchId?: string };
 export type ApiRecord = { id: string; module: ModuleKey; entity: string; recordKey?: string | null; data: Record<string, unknown>; version: number; createdAt: string; updatedAt: string; branchId?: string | null };
 export type CursorPage<T> = { data: T[]; nextCursor: string | null; limit: number };
@@ -71,6 +74,13 @@ export const apiClient = {
   recoverPassword: (email: string, recoveryCode: string, newPassword: string) => request<{ success: true; message: string }>("/api/v1/auth/recovery/complete", { method: "POST", body: JSON.stringify({ email, recoveryCode, newPassword }) }),
   me: () => request<SessionInfo>("/api/v1/auth/me"),
   logout: () => request<{ success: true }>("/api/v1/auth/logout", { method: "POST" }),
+  listSecuritySessions: () => request<{ data: SecuritySessionInfo[] }>("/api/v1/auth/sessions"),
+  revokeSecuritySession: (sessionId: string) => request<{ success: true }>(`/api/v1/auth/sessions/${encodeURIComponent(sessionId)}/revoke`, { method: "POST", body: "{}" }),
+  revokeAllSecuritySessions: () => request<{ success: true; revoked: number }>("/api/v1/auth/sessions/revoke-all", { method: "POST", body: "{}" }),
+  listSecurityEvents: () => request<{ data: SecurityEventInfo[] }>("/api/v1/auth/security-events"),
+  listApiTokens: () => request<{ data: ApiTokenInfo[] }>("/api/v1/auth/api-tokens"),
+  createApiToken: (input: { name: string; expiresInDays: number; currentPassword: string; secondFactor?: string }) => request<{ data: ApiTokenInfo; token: string; warning: string }>("/api/v1/auth/api-tokens", { method: "POST", body: JSON.stringify({ name: input.name, expiresInDays: input.expiresInDays, currentPassword: input.currentPassword, ...(input.secondFactor ? /^\d{6}$/.test(input.secondFactor) ? { otp: input.secondFactor } : { recoveryCode: input.secondFactor } : {}) }) }),
+  revokeApiToken: (tokenId: string, input: { currentPassword: string; secondFactor?: string }) => request<{ success: true }>(`/api/v1/auth/api-tokens/${encodeURIComponent(tokenId)}/revoke`, { method: "POST", body: JSON.stringify({ currentPassword: input.currentPassword, ...(input.secondFactor ? /^\d{6}$/.test(input.secondFactor) ? { otp: input.secondFactor } : { recoveryCode: input.secondFactor } : {}) }) }),
   list: async (module: string, scope: ApiScope, cursor?: string) => (await request<CursorPage<ApiRecord>>(`/api/v1/records?module=${encodeURIComponent(module)}&limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, {}, scope)).data,
   create: (module: ModuleKey, entity: string, data: Record<string, unknown>, scope: ApiScope, recordKey?: string) => request<{ data: ApiRecord }>("/api/v1/records", { method: "POST", body: JSON.stringify({ module, entity, data, ...(recordKey ? { recordKey } : {}) }) }, scope),
   patch: (id: string, data: Record<string, unknown>, expectedVersion: number, scope: ApiScope) => request<{ data: ApiRecord }>(`/api/v1/records/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ data, expectedVersion }) }, scope),

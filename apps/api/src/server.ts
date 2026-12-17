@@ -1,5 +1,6 @@
 import "dotenv/config";
 import crypto from "node:crypto";
+import { createServer } from "node:http";
 import { resolveTxt } from "node:dns/promises";
 import express, { type NextFunction, type Request, type Response } from "express";
 import cookieParser from "cookie-parser";
@@ -7,7 +8,7 @@ import cors from "cors";
 import helmet from "helmet";
 import { z } from "zod";
 import { allowsTenantPermission, assertTenantPermission, type ModuleKey } from "./authz.js";
-import { ACCESS_COOKIE_NAME, REFRESH_COOKIE_NAME, authenticate, clearSessionCookies, enforceCsrf, enforceTrustedOrigin, listSessions, login, refreshSession, requireAuth, requireTenant, revokeAllSessions, revokeCurrentSession, revokeSession, setSessionCookies, verifyAccountPassword, verifyAccountPasswordWithRecovery } from "./auth.js";
+import { ACCESS_COOKIE_NAME, DEVICE_COOKIE_NAME, REFRESH_COOKIE_NAME, authenticate, clearSessionCookies, createApiToken, enforceCsrf, enforceTrustedOrigin, listApiTokens, listSecurityEvents, listSessions, login, refreshSession, requireAuth, requireTenant, revokeAllSessions, revokeApiToken, revokeCurrentSession, revokeSession, setSessionCookies, verifyAccountPassword, verifyAccountPasswordWithRecovery } from "./auth.js";
 import { healthQuery, pool, withTenant } from "./db.js";
 import { calculateInvoiceTotals, canTransitionInvoice, formatMinorUnits, parseMoneyToMinor } from "@soho/contracts/business";
 import { ensureTransferAvailable, validateCreateRecord, validateStockTransfer } from "./record-rules.js";
@@ -21,6 +22,8 @@ import { canonicalHostname, issueDomainVerificationChallenge, resolveDeploymentI
 import { assertPasswordPolicy, hashPassword } from "./password.js";
 import { encryptTotpSecret, generateTotpSecret, isMfaRequiredRole, mfaPolicyRoles, verifyTotp } from "./mfa.js";
 import { registerMemberAdminRoutes } from "./member-admin.js";
+import { attachRealtimeGateway } from "./realtime.js";
+import { closeAllRealtimeConnections, closeRealtimeConnectionsForUser } from "./realtime-connections.js";
 
 const app = express();
 const port = Number(process.env.PORT ?? 8080);
@@ -85,7 +88,7 @@ const invitationClaimLimiter = createFixedWindowLimiter(8, 900_000, Date.now, re
 });
 const loginAccountLimiter = createFixedWindowLimiter(Number(process.env.MFA_MAX_ATTEMPTS ?? 5), Number(process.env.MFA_WINDOW_MS ?? 900_000), Date.now, request => crypto.createHash("sha256").update(String(request.body?.email ?? "").trim().toLowerCase()).digest("hex"));
 const mfaVerificationLimiter = createFixedWindowLimiter(Number(process.env.MFA_MAX_ATTEMPTS ?? 5), Number(process.env.MFA_WINDOW_MS ?? 900_000), Date.now, request => `${request.auth?.userId ?? "unknown"}:${request.ip || request.socket.remoteAddress || "unknown"}`);
-app.post("/api/v1/auth/login", loginLimiter, loginAccountLimiter, async (request, response, next) => { try { const userAgent = request.get("user-agent"); const result = await login(request.body, request.deployment?.organisationId, userAgent ?? "Browser", { ...(request.ip ? { sourceIp: request.ip } : {}), ...(userAgent ? { userAgent } : {}), ...(request.requestId ? { requestId: request.requestId } : {}) }); const memberships = await pool.query(`SELECT organisation_id AS "organisationId", organisation_name AS "organisationName", workspace_id AS "workspaceId", workspace_name AS "workspaceName", role, branch_ids AS "branchIds" FROM soho_list_memberships($1)`, [result.user.id]); const scopedMemberships = scopeMembershipsToDeployment(memberships.rows, request.deployment?.organisationId); const mfaRequired = scopedMemberships.some((membership: { role: string }) => isMfaRequiredRole(membership.role)); setSessionCookies(response, result); response.json({ user: result.user, memberships: scopedMemberships, mfaEnabled: result.mfaEnabled, mfaRequired, mfaRequiredRoles: mfaPolicyRoles(), expiresAt: result.expiresAt.toISOString() }); } catch (error) { next(error); } });
+app.post("/api/v1/auth/login", loginLimiter, loginAccountLimiter, async (request, response, next) => { try { const userAgent = request.get("user-agent"); const existingDeviceKey = request.cookies?.[DEVICE_COOKIE_NAME]; const deviceKey = typeof existingDeviceKey === "string" && /^[A-Za-z0-9_-]{43}$/.test(existingDeviceKey) ? existingDeviceKey : crypto.randomBytes(32).toString("base64url"); const result = await login(request.body, request.deployment?.organisationId, userAgent ?? "Browser", { ...(request.ip ? { sourceIp: request.ip } : {}), ...(userAgent ? { userAgent } : {}), ...(request.requestId ? { requestId: request.requestId } : {}), deviceKey }); const memberships = await pool.query(`SELECT organisation_id AS "organisationId", organisation_name AS "organisationName", workspace_id AS "workspaceId", workspace_name AS "workspaceName", role, branch_ids AS "branchIds" FROM soho_list_memberships($1)`, [result.user.id]); const scopedMemberships = scopeMembershipsToDeployment(memberships.rows, request.deployment?.organisationId); const mfaRequired = scopedMemberships.some((membership: { role: string }) => isMfaRequiredRole(membership.role)); response.cookie(DEVICE_COOKIE_NAME, deviceKey, { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "strict", path: "/", maxAge: 90 * 24 * 60 * 60 * 1000 }); setSessionCookies(response, result); response.json({ user: result.user, memberships: scopedMemberships, mfaEnabled: result.mfaEnabled, mfaRequired, mfaRequiredRoles: mfaPolicyRoles(), expiresAt: result.expiresAt.toISOString(), securityNotice: result.newDevice ? "A sign-in from a new browser was detected. Review Devices & sessions if this was not you." : null }); } catch (error) { next(error); } });
 app.post("/api/v1/auth/recovery/complete", recoverySourceLimiter, recoveryAccountLimiter, recoveryProgressiveDelay, async (request, response, next) => {
   try {
     const input = z.object({ email: z.string().email().max(320), recoveryCode: z.string().regex(/^[A-Za-z0-9_-]{40,60}$/), newPassword: z.string().min(14).max(256) }).parse(request.body);
@@ -109,6 +112,7 @@ app.post("/api/v1/auth/password/change", authenticate, mfaVerificationLimiter, a
     const nextHash = await hashPassword(input.newPassword);
     const result = await pool.query<{ soho_change_account_password: boolean }>("SELECT public.soho_change_account_password($1,$2,$3,$4,$5::inet,$6)", [user.userId, expectedHash, nextHash, request.requestId ?? null, request.ip ?? null, request.get("user-agent") ?? null]);
     if (!result.rows[0]?.soho_change_account_password) throw Object.assign(new Error("The password changed concurrently; sign in again and retry."), { statusCode: 409, code: "PASSWORD_CHANGED_CONCURRENTLY" });
+    closeRealtimeConnectionsForUser(user.userId);
     clearSessionCookies(response);
     response.json({ success: true, message: "Password changed. All active sessions were revoked; sign in again." });
   } catch (error) { next(error); }
@@ -131,9 +135,37 @@ app.post("/api/v1/auth/logout", authenticate, async (request, response, next) =>
 app.get("/api/v1/auth/sessions", authenticate, async (request, response, next) => { try { const user = requireAuth(request); const sessions = await listSessions(user.userId); response.json({ data: sessions.map(session => ({ ...session, current: session.sessionId === user.sessionId })) }); } catch (error) { next(error); } });
 app.post("/api/v1/auth/sessions/revoke-all", authenticate, async (request, response, next) => { try { const user = requireAuth(request); const revoked = await revokeAllSessions(user.userId); clearSessionCookies(response); response.json({ success: true, revoked }); } catch (error) { next(error); } });
 app.post("/api/v1/auth/sessions/:sessionId/revoke", authenticate, async (request, response, next) => { try { const user = requireAuth(request); const sessionId = z.string().uuid().parse(request.params.sessionId); await revokeSession(user.userId, sessionId); if (sessionId === user.sessionId) clearSessionCookies(response); response.json({ success: true }); } catch (error) { next(error); } });
+app.get("/api/v1/auth/security-events", authenticate, async (request, response, next) => { try { response.setHeader("Cache-Control", "no-store, private"); response.json({ data: await listSecurityEvents(requireAuth(request).userId) }); } catch (error) { next(error); } });
+app.get("/api/v1/auth/api-tokens", authenticate, async (request, response, next) => { try { response.setHeader("Cache-Control", "no-store, private"); response.json({ data: await listApiTokens(requireAuth(request).userId) }); } catch (error) { next(error); } });
+app.post("/api/v1/auth/api-tokens", authenticate, mfaVerificationLimiter, async (request, response, next) => {
+  try {
+    const user = requireAuth(request);
+    const input = z.object({ currentPassword: z.string().min(1).max(256), otp: z.string().regex(/^\d{6}$/).optional(), recoveryCode: z.string().regex(/^[A-Za-z0-9_-]{40,60}$/).optional(), name: z.string().trim().min(2).max(80), expiresInDays: z.number().int().min(1).max(365).default(90) }).refine(value => !(value.otp && value.recoveryCode)).parse(request.body);
+    if (!await verifyAccountPasswordWithRecovery(user.userId, user.email, input.currentPassword, input.otp, input.recoveryCode)) throw Object.assign(new Error("Current password and authenticator or unused recovery code are required."), { statusCode: 401, code: "REAUTHENTICATION_FAILED" });
+    const id = crypto.randomUUID(); const secretPart = crypto.randomBytes(32).toString("base64url");
+    const token = `soho_pat_${id}.${secretPart}`; const tokenHash = crypto.createHash("sha256").update(secretPart).digest("hex");
+    const prefix = `soho_pat_${id}.${secretPart.slice(0, 8)}`; const expiresAt = new Date(Date.now() + input.expiresInDays * 86_400_000);
+    const created = await createApiToken(user.userId, id, input.name, tokenHash, prefix, expiresAt);
+    if (!created) throw Object.assign(new Error("Token limit reached or account is inactive."), { statusCode: 409, code: "API_TOKEN_LIMIT" });
+    response.setHeader("Cache-Control", "no-store, private");
+    response.status(201).json({ data: { ...created, active: true }, token, warning: "Copy this read-only API token now. It is shown once and cannot make changes." });
+  } catch (error) {
+    if ((error as { code?: string }).code === "23505") { next(Object.assign(new Error("An API token with this name already exists."), { statusCode: 409, code: "API_TOKEN_NAME_EXISTS" })); return; }
+    next(error);
+  }
+});
+app.post("/api/v1/auth/api-tokens/:tokenId/revoke", authenticate, mfaVerificationLimiter, async (request, response, next) => {
+  try {
+    const user = requireAuth(request); const tokenId = z.string().uuid().parse(request.params.tokenId);
+    const input = z.object({ currentPassword: z.string().min(1).max(256), otp: z.string().regex(/^\d{6}$/).optional(), recoveryCode: z.string().regex(/^[A-Za-z0-9_-]{40,60}$/).optional() }).refine(value => !(value.otp && value.recoveryCode)).parse(request.body);
+    if (!await verifyAccountPasswordWithRecovery(user.userId, user.email, input.currentPassword, input.otp, input.recoveryCode)) throw Object.assign(new Error("Current password and authenticator or unused recovery code are required."), { statusCode: 401, code: "REAUTHENTICATION_FAILED" });
+    if (!await revokeApiToken(user.userId, tokenId)) throw Object.assign(new Error("API token was not found or was already revoked."), { statusCode: 404, code: "API_TOKEN_NOT_FOUND" });
+    response.json({ success: true });
+  } catch (error) { next(error); }
+});
 app.post("/api/v1/auth/mfa/setup", authenticate, mfaVerificationLimiter, async (request, response, next) => { try { const user = requireAuth(request); const input = z.object({ currentPassword: z.string().min(1).max(256), currentOtp: z.string().regex(/^\d{6}$/).optional(), recoveryCode: z.string().regex(/^[A-Za-z0-9_-]{40,60}$/).optional() }).refine(value => !(value.currentOtp && value.recoveryCode)).parse(request.body); if (!await verifyAccountPasswordWithRecovery(user.userId, user.email, input.currentPassword, input.currentOtp, input.recoveryCode)) throw Object.assign(new Error("Current password and authenticator or unused recovery code are required."), { statusCode: 401, code: "REAUTHENTICATION_FAILED" }); const secret = generateTotpSecret(); response.json({ data: { secret, issuer: "Soho One", account: user.email, otpauth: `otpauth://totp/Soho%20One:${encodeURIComponent(user.email)}?secret=${secret}&issuer=Soho%20One&algorithm=SHA1&digits=6&period=30` }, warning: "Scan or enter this secret only in your authenticator. The secret is encrypted before database storage and is not logged." }); } catch (error) { next(error); } });
-app.post("/api/v1/auth/mfa/enable", authenticate, mfaVerificationLimiter, async (request, response, next) => { try { const user = requireAuth(request); const input = z.object({ currentPassword: z.string().min(1).max(256), currentOtp: z.string().regex(/^\d{6}$/).optional(), currentRecoveryCode: z.string().regex(/^[A-Za-z0-9_-]{40,60}$/).optional(), secret: z.string().min(16).max(64), code: z.string().regex(/^\d{6}$/) }).refine(value => !(value.currentOtp && value.currentRecoveryCode)).parse(request.body); if (!await verifyAccountPasswordWithRecovery(user.userId, user.email, input.currentPassword, input.currentOtp, input.currentRecoveryCode)) throw Object.assign(new Error("Current password and authenticator or unused recovery code are required."), { statusCode: 401, code: "REAUTHENTICATION_FAILED" }); if (!verifyTotp(input.secret, input.code)) throw Object.assign(new Error("The authenticator code is invalid."), { statusCode: 400, code: "INVALID_MFA_CODE" }); const codes = Array.from({ length: 10 }, () => crypto.randomBytes(32).toString("base64url")); const hashes = codes.map(code => crypto.createHash("sha256").update(code, "utf8").digest("hex")); await pool.query("SELECT public.soho_set_mfa($1,$2,true,$3::text[])", [user.userId, encryptTotpSecret(input.secret), hashes]); await pool.query("SELECT public.soho_log_mfa_event($1,'mfa_enabled',$2::inet,$3,$4)", [user.userId, request.ip ?? null, request.get("user-agent") ?? null, request.requestId ?? null]); clearSessionCookies(response); response.json({ success: true, codes, message: "MFA is enabled. Save the ten recovery codes now; active sessions were revoked and you must sign in again." }); } catch (error) { next(error); } });
-app.post("/api/v1/auth/mfa/disable", authenticate, mfaVerificationLimiter, async (request, response, next) => { try { const user = requireAuth(request); const input = z.object({ currentPassword: z.string().min(1).max(256), otp: z.string().regex(/^\d{6}$/).optional(), recoveryCode: z.string().regex(/^[A-Za-z0-9_-]{40,60}$/).optional() }).refine(value => Boolean(value.otp) !== Boolean(value.recoveryCode)).parse(request.body); if (!user.mfaEnabled) throw Object.assign(new Error("MFA is not enabled for this account."), { statusCode: 409, code: "MFA_NOT_ENABLED" }); if (!await verifyAccountPasswordWithRecovery(user.userId, user.email, input.currentPassword, input.otp, input.recoveryCode)) throw Object.assign(new Error("Current password and authenticator or unused recovery code are required."), { statusCode: 401, code: "REAUTHENTICATION_FAILED" }); await pool.query("SELECT public.soho_set_mfa($1,NULL,false,ARRAY[]::text[])", [user.userId]); await pool.query("SELECT public.soho_log_mfa_event($1,'mfa_disabled',$2::inet,$3,$4)", [user.userId, request.ip ?? null, request.get("user-agent") ?? null, request.requestId ?? null]); clearSessionCookies(response); response.json({ success: true, message: "MFA was disabled and all active sessions were revoked. Sign in again." }); } catch (error) { next(error); } });
+app.post("/api/v1/auth/mfa/enable", authenticate, mfaVerificationLimiter, async (request, response, next) => { try { const user = requireAuth(request); const input = z.object({ currentPassword: z.string().min(1).max(256), currentOtp: z.string().regex(/^\d{6}$/).optional(), currentRecoveryCode: z.string().regex(/^[A-Za-z0-9_-]{40,60}$/).optional(), secret: z.string().min(16).max(64), code: z.string().regex(/^\d{6}$/) }).refine(value => !(value.currentOtp && value.currentRecoveryCode)).parse(request.body); if (!await verifyAccountPasswordWithRecovery(user.userId, user.email, input.currentPassword, input.currentOtp, input.currentRecoveryCode)) throw Object.assign(new Error("Current password and authenticator or unused recovery code are required."), { statusCode: 401, code: "REAUTHENTICATION_FAILED" }); if (!verifyTotp(input.secret, input.code)) throw Object.assign(new Error("The authenticator code is invalid."), { statusCode: 400, code: "INVALID_MFA_CODE" }); const codes = Array.from({ length: 10 }, () => crypto.randomBytes(32).toString("base64url")); const hashes = codes.map(code => crypto.createHash("sha256").update(code, "utf8").digest("hex")); await pool.query("SELECT public.soho_set_mfa($1,$2,true,$3::text[])", [user.userId, encryptTotpSecret(input.secret), hashes]); await pool.query("SELECT public.soho_log_mfa_event($1,'mfa_enabled',$2::inet,$3,$4)", [user.userId, request.ip ?? null, request.get("user-agent") ?? null, request.requestId ?? null]); closeRealtimeConnectionsForUser(user.userId); clearSessionCookies(response); response.json({ success: true, codes, message: "MFA is enabled. Save the ten recovery codes now; active sessions were revoked and you must sign in again." }); } catch (error) { next(error); } });
+app.post("/api/v1/auth/mfa/disable", authenticate, mfaVerificationLimiter, async (request, response, next) => { try { const user = requireAuth(request); const input = z.object({ currentPassword: z.string().min(1).max(256), otp: z.string().regex(/^\d{6}$/).optional(), recoveryCode: z.string().regex(/^[A-Za-z0-9_-]{40,60}$/).optional() }).refine(value => Boolean(value.otp) !== Boolean(value.recoveryCode)).parse(request.body); if (!user.mfaEnabled) throw Object.assign(new Error("MFA is not enabled for this account."), { statusCode: 409, code: "MFA_NOT_ENABLED" }); if (!await verifyAccountPasswordWithRecovery(user.userId, user.email, input.currentPassword, input.otp, input.recoveryCode)) throw Object.assign(new Error("Current password and authenticator or unused recovery code are required."), { statusCode: 401, code: "REAUTHENTICATION_FAILED" }); await pool.query("SELECT public.soho_set_mfa($1,NULL,false,ARRAY[]::text[])", [user.userId]); await pool.query("SELECT public.soho_log_mfa_event($1,'mfa_disabled',$2::inet,$3,$4)", [user.userId, request.ip ?? null, request.get("user-agent") ?? null, request.requestId ?? null]); closeRealtimeConnectionsForUser(user.userId); clearSessionCookies(response); response.json({ success: true, message: "MFA was disabled and all active sessions were revoked. Sign in again." }); } catch (error) { next(error); } });
 app.get("/api/v1/organisations", authenticate, async (request, response, next) => { try { const user = requireAuth(request); const result = await pool.query(`SELECT organisation_id AS "organisationId", organisation_name AS "organisationName", organisation_slug AS slug, workspace_id AS "workspaceId", workspace_name AS "workspaceName", workspace_slug AS "workspaceSlug", role, branch_ids AS "branchIds" FROM soho_list_memberships($1)`, [user.userId]); response.json({ data: scopeMembershipsToDeployment(result.rows, request.deployment?.organisationId) }); } catch (error) { next(error); } });
 
 app.get("/api/v1/admin/deployment-domains", authenticate, requireTenant, async (request, response, next) => {
@@ -709,6 +741,23 @@ async function validateCreate(module: string, entity: string, data: Record<strin
   return validateCreateRecord(module, entity, data);
 }
 
-const shutdown = async (signal: string) => { console.info(`[soho-api] ${signal} received; shutting down`); await pool.end(); process.exit(0); };
+async function redactExpiredSecurityEventIps(): Promise<void> {
+  try { await pool.query("SELECT public.soho_redact_security_event_ips()"); }
+  catch (error) { console.error("[soho-api] security IP retention cleanup failed", error instanceof Error ? error.message : "unknown error"); }
+}
+void redactExpiredSecurityEventIps();
+const securityIpCleanupTimer = setInterval(() => void redactExpiredSecurityEventIps(), 6 * 60 * 60 * 1000);
+securityIpCleanupTimer.unref();
+
+const httpServer = createServer(app);
+attachRealtimeGateway(httpServer);
+const shutdown = async (signal: string) => {
+  console.info(`[soho-api] ${signal} received; shutting down`);
+  clearInterval(securityIpCleanupTimer);
+  closeAllRealtimeConnections();
+  await new Promise<void>(resolveClose => httpServer.close(() => resolveClose()));
+  await pool.end();
+  process.exit(0);
+};
 process.once("SIGINT", () => void shutdown("SIGINT")); process.once("SIGTERM", () => void shutdown("SIGTERM"));
-app.listen(port, "0.0.0.0", () => console.info(`[soho-api] listening on configured port ${port}`));
+httpServer.listen(port, "0.0.0.0", () => console.info(`[soho-api] listening on configured port ${port}`));

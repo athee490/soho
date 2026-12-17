@@ -11,7 +11,7 @@ This roadmap sequences the 61-page Product & Engineering Master Specification (v
 - Close one task at a time only after code, migration, authorization, tests, docs and required evidence are present. Cross-task dependencies may be prepared, but do not mark dependent work closed early.
 - Baseline preview uses explicitly synthetic demo data. It is not the production deployment.
 
-**Current progress:** **Stage 2/8, 12/32 Stage 2 tasks, 12/170 tasks overall.** `ID-001` through `ID-012` are complete. `ID-013`, session/device security center, is next.
+**Current progress:** **Stage 2/8, 13/32 Stage 2 tasks, 13/170 tasks overall.** `ID-001` through `ID-013` are complete. `ID-014`, audit security events, is next.
 
 ## Delivery stages
 
@@ -107,7 +107,7 @@ ASVS mapping, external penetration test/retest, privacy lifecycle, load/soak and
 | 2 | `ID-010` | P0 | Database-backed RBAC and policy engine | **Complete** — migration-backed role/action policy, effective user grants, default-deny evaluator and API/search/file coverage verified; absent export/WebSocket/user-authorized worker surfaces explicitly documented |
 | 2 | `ID-011` | P0 | Record-level, field-level and data masking | **Complete** — self/team row scope, recursive field masks, search-safe sensitive values, scoped CSV export, and PostgreSQL acceptance verified; see [`2026-12-record-scope-batch-03.md`](implementation/2026-12-record-scope-batch-03.md) |
 | 2 | `ID-012` | P0 | Branch/workspace permission administration | **Complete** — reusable multi-workspace branch scopes, default-deny branch access, non-impersonating role preview, cross-branch read/write/export denial, and PostgreSQL acceptance verified; see [`2026-12-branch-workspace-scope-batch-04.md`](implementation/2026-12-branch-workspace-scope-batch-04.md) |
-| 2 | `ID-013` | P1 | Session/device security center | Implementation/evidence not yet verified against acceptance criteria |
+| 2 | `ID-013` | P1 | Session/device security center | **Complete** — coarse-IP session/device listing, new-device alert, single/all-session revocation, read-only personal API tokens, IP retention, and PostgreSQL/API/WebSocket acceptance verified; see [`2026-12-session-device-security-center-id-013.md`](implementation/2026-12-session-device-security-center-id-013.md) |
 | 2 | `ID-014` | P0 | Audit security events | Implementation/evidence not yet verified against acceptance criteria |
 | 2 | `ID-021` | P0 | Local-only authentication provider | Implementation/evidence not yet verified against acceptance criteria |
 | 2 | `ID-022` | P0 | Offline recovery and administrator reset | Implementation/evidence not yet verified against acceptance criteria |
@@ -264,7 +264,7 @@ ASVS mapping, external penetration test/retest, privacy lifecycle, load/soak and
 
 ## Current first item
 
-`ID-013` is next: session/device security center. `ID-012` passed reusable multi-workspace assignment, role preview without session mutation, default-deny cross-branch read/write/export, and PostgreSQL acceptance checks. Its evidence record documents migration 027, API/UI coverage and the synthetic preview boundary.
+`ID-014` is next: audit security events. `ID-013` passed session/device security, new-browser notification, session revocation, personal read-only API-token, IP-retention, and PostgreSQL/API/WebSocket acceptance checks. Its evidence record documents migration 028, the checksum, preview boundary, and single-process WebSocket test scope.
 
 
 ## Progress update — 2026-12-17
@@ -322,4 +322,9 @@ ASVS mapping, external penetration test/retest, privacy lifecycle, load/soak and
 
 **Stage 2/8 progress:** `ID-012` is complete: **12/32 Stage 2 tasks and 12/170 tasks overall**. Migration 027 materializes existing broad admin/super-admin branch access into explicit active-branch allowlists and changes empty branch lists to no branch-specific access. Reusable scope presets span one or more workspaces; role selection stays separate, and applying a preset leaves unlisted memberships unchanged. The API enforces branch membership across record reads, writes and exports. Administrators can preview role permissions without changing identity or session state.
 
-**Verification:** `pnpm test` passes **71 tests across 14 files**, including the ID-012 PostgreSQL acceptance test. `pnpm typecheck` and `VITE_AUTH_MODE=server pnpm build` pass. Migration 027 is recorded in the isolated PostgreSQL acceptance database with a matching SHA-256 checksum. `git diff --check` passes. Local and forwarded preview endpoints return HTTP 200; the preview remains synthetic, and no production or VPS deployment is claimed. **Next item:** `ID-013`, session/device security center.
+**Verification:** `pnpm test` passes **71 tests across 14 files**, including the ID-012 PostgreSQL acceptance test. `pnpm typecheck` and `VITE_AUTH_MODE=server pnpm build` pass. Migration 027 is recorded in the isolated PostgreSQL acceptance database with a matching SHA-256 checksum. `git diff --check` passes. Local and forwarded preview endpoints return HTTP 200; the preview remains synthetic, and no production or VPS deployment is claimed. **At that checkpoint, the next item was:** `ID-013`, session/device security center.
+
+
+**Stage 2/8 checkpoint after ID-013:** `ID-013` is complete at **13/32 Stage 2 tasks and 13/170 tasks overall**. Migration 028 adds coarse-IP session/device inventory, new-browser notifications backed by a per-user device-key hash, single/all-session revocation, read-only personal API tokens, and raw-IP cleanup after 30 days. Revocation rejects subsequent API requests and WebSocket handshakes; active WebSockets close in the API process that holds the connection.
+
+**Verification:** API and contracts pass **74 tests across 14 files**; web passes **4 tests across 2 files**. Monorepo typechecks and the server-auth production build pass. The PostgreSQL-backed identity/session suite passes **20 cases**. Migration 028's recorded SHA-256 matches the SQL file. Local and forwarded preview endpoints return HTTP 200; the preview is synthetic, and no production or VPS deployment is claimed. The WebSocket connection registry is process-local; API authentication and new handshakes validate session state against PostgreSQL. **Next item:** `ID-014`, audit security events.

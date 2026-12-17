@@ -6,6 +6,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import jwt from "jsonwebtoken";
 import { Pool, type PoolClient } from "pg";
+import WebSocket from "ws";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { generateTotpSecret, totpCode } from "./mfa.js";
 import { ROLE_PERMISSIONS, type RoleKey } from "./authz.js";
@@ -182,8 +183,8 @@ async function stopApi(): Promise<void> {
   apiProcess = undefined;
 }
 
-async function login(): Promise<HttpResult> {
-  return httpJson("/api/v1/auth/login", { email: "session-owner@example.test", password: "Valid-Test-Password-42!" });
+async function login(cookies: CookieJar = {}): Promise<HttpResult> {
+  return httpJson("/api/v1/auth/login", { email: "session-owner@example.test", password: "Valid-Test-Password-42!" }, cookies);
 }
 
 function tenantHeaders(session: HttpResult): Record<string, string> {
@@ -214,6 +215,28 @@ async function insertTestMember(email: string, organisationId: string, workspace
 
 async function sessionIdFrom(cookies: CookieJar): Promise<string> {
   return refreshParts(cookies.soho_refresh!).sessionId;
+}
+
+function openRealtime(accessToken: string): Promise<WebSocket> {
+  return new Promise((resolveSocket, reject) => {
+    const socket = new WebSocket(`ws://127.0.0.1:${apiPort}/api/v1/realtime`, { headers: { origin: `https://${primaryHost}`, authorization: `Bearer ${accessToken}` } });
+    socket.once("open", () => resolveSocket(socket));
+    socket.once("error", reject);
+  });
+}
+
+function rejectedRealtimeStatus(accessToken: string): Promise<number> {
+  return new Promise((resolveStatus, reject) => {
+    const socket = new WebSocket(`ws://127.0.0.1:${apiPort}/api/v1/realtime`, { headers: { origin: `https://${primaryHost}`, authorization: `Bearer ${accessToken}` } });
+    const timer = setTimeout(() => { socket.terminate(); reject(new Error("WebSocket handshake did not return an HTTP rejection.")); }, 5000);
+    socket.once("unexpected-response", (_request, response) => { clearTimeout(timer); response.resume(); socket.terminate(); resolveStatus(response.statusCode ?? 0); });
+    socket.once("open", () => { clearTimeout(timer); socket.close(); reject(new Error("Revoked session unexpectedly opened a WebSocket.")); });
+    socket.once("error", error => { if (socket.readyState !== WebSocket.CLOSING && socket.readyState !== WebSocket.CLOSED) { clearTimeout(timer); reject(error); } });
+  });
+}
+
+function waitForRealtimeClose(socket: WebSocket): Promise<{ code: number; reason: string }> {
+  return new Promise(resolveClose => socket.once("close", (code, reason) => resolveClose({ code, reason: reason.toString() })));
 }
 
 describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery", () => {
@@ -295,6 +318,32 @@ describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery",
     expect(revokedAccess.status).toBe(401);
   }, 30000);
 
+  it("notifies on a new browser and recognizes the same browser without trusting it to bypass MFA", async () => {
+    const first = await login();
+    expect(first.status).toBe(200);
+    expect(first.data.securityNotice).toMatch(/new browser/i);
+    expect(first.cookies.soho_device).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    const deviceCookie = first.headers["set-cookie"]?.find(cookie => cookie.startsWith("soho_device="));
+    expect(deviceCookie).toContain("HttpOnly");
+    expect(deviceCookie).toContain("SameSite=Strict");
+
+    const sessionId = await sessionIdFrom(first.cookies);
+    const stored = await pool!.query<{ device_key_hash: string }>("SELECT device_key_hash FROM auth_sessions WHERE id=$1", [sessionId]);
+    const userId = (await pool!.query<{ id: string }>("SELECT id FROM users WHERE email='session-owner@example.test'")).rows[0]!.id;
+    expect(stored.rows[0]?.device_key_hash).toBe(digest(`${userId}\0${first.cookies.soho_device}`));
+    expect(JSON.stringify(stored.rows)).not.toContain(first.cookies.soho_device);
+
+    const sameBrowser = await login(first.cookies);
+    expect(sameBrowser.status).toBe(200);
+    expect(sameBrowser.data.securityNotice).toBeNull();
+    expect(sameBrowser.cookies.soho_device).toBe(first.cookies.soho_device);
+
+    const otherBrowser = await login();
+    expect(otherBrowser.status).toBe(200);
+    expect(otherBrowser.data.securityNotice).toMatch(/new browser/i);
+    expect(otherBrowser.cookies.soho_device).not.toBe(first.cookies.soho_device);
+  }, 30000);
+
   it("enforces CSRF, lists device sessions, revokes an individual session, and supports logout", async () => {
     const first = await login();
     const second = await login();
@@ -308,7 +357,16 @@ describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery",
     const sessions = await httpJson("/api/v1/auth/sessions", undefined, firstCookies);
     expect(sessions.status).toBe(200);
     expect(sessions.data.data).toHaveLength(2);
-    expect(sessions.data.data.find((session: any) => session.sessionId === firstSessionId)).toMatchObject({ current: true, deviceLabel: "ID-003 integration browser", active: true });
+    expect(sessions.data.data.find((session: any) => session.sessionId === firstSessionId)).toMatchObject({ current: true, deviceLabel: "ID-003 integration browser", userAgent: "ID-003 integration browser", ipCoarse: expect.any(String), active: true });
+    const securityEvents = await httpJson("/api/v1/auth/security-events", undefined, firstCookies);
+    expect(securityEvents.status).toBe(200);
+    expect(securityEvents.data.data).toContainEqual(expect.objectContaining({ eventType: "new_device_login", userAgent: "ID-003 integration browser", ipCoarse: expect.any(String) }));
+    const coarseExamples = await pool!.query<{ ipv4: string; ipv4Mapped: string; ipv6: string }>("SELECT public.soho_coarsen_ip('192.0.2.44'::inet)::text AS ipv4, public.soho_coarsen_ip('::ffff:192.0.2.44'::inet)::text AS \"ipv4Mapped\", public.soho_coarsen_ip('2001:db8:abcd:1234::44'::inet)::text AS ipv6");
+    expect(coarseExamples.rows[0]).toEqual({ ipv4: "192.0.2.0/24", ipv4Mapped: "192.0.2.0/24", ipv6: "2001:db8:abcd::/48" });
+    const newDeviceEventId = (await pool!.query<{ id: string }>("SELECT id FROM auth_security_events WHERE user_id=(SELECT id FROM users WHERE email='session-owner@example.test') AND event_type='new_device_login' ORDER BY occurred_at LIMIT 1")).rows[0]!.id;
+    await pool!.query("UPDATE auth_security_events SET source_ip='203.0.113.45'::inet,occurred_at=now()-interval '31 days' WHERE id=$1", [newDeviceEventId]);
+    expect(Number((await pool!.query("SELECT public.soho_redact_security_event_ips() AS changed")).rows[0]?.changed)).toBeGreaterThan(0);
+    expect((await pool!.query<{ source_ip: string | null }>("SELECT source_ip::text AS source_ip FROM auth_security_events WHERE id=$1", [newDeviceEventId])).rows[0]?.source_ip).toBeNull();
 
     const missingCsrf = await httpJson("/api/v1/auth/logout", {}, firstCookies, false);
     expect(missingCsrf.status).toBe(403);
@@ -323,6 +381,49 @@ describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery",
     const logout = await httpJson("/api/v1/auth/logout", {}, firstCookies);
     expect(logout.status).toBe(200);
     expect((await httpJson("/api/v1/auth/me", undefined, firstCookies)).status).toBe(401);
+  }, 30000);
+
+  it("stores only API-token digests, allows reads, blocks mutations, and revokes access immediately", async () => {
+    const signedIn = await login();
+    const created = await httpJson("/api/v1/auth/api-tokens", { name: "Integration reporting", expiresInDays: 30, currentPassword: "Valid-Test-Password-42!" }, signedIn.cookies);
+    expect(created.status, JSON.stringify(created.data)).toBe(201);
+    expect(created.data.data).toMatchObject({ name: "Integration reporting", active: true });
+    const token = created.data.token as string;
+    const match = /^soho_pat_([0-9a-f-]{36})\.([A-Za-z0-9_-]{43})$/.exec(token);
+    expect(match).toBeTruthy();
+    const tokenId = match![1]!; const tokenSecret = match![2]!;
+    const stored = await pool!.query<{ token_hash: string; token_prefix: string }>("SELECT token_hash,token_prefix FROM user_api_tokens WHERE id=$1", [tokenId]);
+    expect(stored.rows[0]?.token_hash).toBe(digest(tokenSecret));
+    expect(stored.rows[0]?.token_prefix).toBe(created.data.data.tokenPrefix);
+    expect(JSON.stringify(stored.rows)).not.toContain(tokenSecret);
+
+    const read = await httpJson("/api/v1/auth/me", undefined, {}, true, { authorization: `Bearer ${token}` });
+    expect(read.status).toBe(200);
+    expect(read.data.user.email).toBe("session-owner@example.test");
+    const mutation = await httpJson("/api/v1/auth/logout", {}, signedIn.cookies, true, { authorization: `Bearer ${token}` }, "POST");
+    expect(mutation.status).toBe(403);
+    expect(mutation.data.error.code).toBe("API_TOKEN_READ_ONLY");
+
+    const listed = await httpJson("/api/v1/auth/api-tokens", undefined, signedIn.cookies);
+    expect(listed.status).toBe(200);
+    expect(listed.data.data).toContainEqual(expect.objectContaining({ id: tokenId, name: "Integration reporting", active: true }));
+    const revoked = await httpJson(`/api/v1/auth/api-tokens/${tokenId}/revoke`, { currentPassword: "Valid-Test-Password-42!" }, signedIn.cookies);
+    expect(revoked.status, JSON.stringify(revoked.data)).toBe(200);
+    const afterRevoke = await httpJson("/api/v1/auth/me", undefined, {}, true, { authorization: `Bearer ${token}` });
+    expect(afterRevoke.status).toBe(401);
+  }, 30000);
+
+  it("closes a live WebSocket on session revocation and rejects a new handshake", async () => {
+    const signedIn = await login();
+    const accessToken = signedIn.cookies.soho_access!;
+    const sessionId = await sessionIdFrom(signedIn.cookies);
+    const socket = await openRealtime(accessToken);
+    const closed = waitForRealtimeClose(socket);
+    const revoked = await httpJson(`/api/v1/auth/sessions/${sessionId}/revoke`, {}, signedIn.cookies);
+    expect(revoked.status, JSON.stringify(revoked.data)).toBe(200);
+    expect(await closed).toEqual({ code: 4401, reason: "Credential revoked" });
+    expect((await httpJson("/api/v1/auth/me", undefined, signedIn.cookies)).status).toBe(401);
+    expect(await rejectedRealtimeStatus(accessToken)).toBe(401);
   }, 30000);
 
   it("stores offline recovery-code hashes and consumes one code once without revealing account existence", async () => {

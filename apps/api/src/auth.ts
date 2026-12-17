@@ -6,9 +6,11 @@ import { findMembership, loadEffectivePermissions, pool } from "./db.js";
 import { assertScope, type AuthMembership, type RequestedScope } from "./authz.js";
 import { decryptTotpSecret, encryptTotpSecret, isMfaRequiredRole, verifyTotp } from "./mfa.js";
 import { DUMMY_ARGON2ID_HASH, hashPassword, needsPasswordHashUpgrade, verifyPassword } from "./password.js";
+import { closeRealtimeConnectionsForApiToken, closeRealtimeConnectionsForSession } from "./realtime-connections.js";
 
 export const ACCESS_COOKIE_NAME = "soho_access";
 export const REFRESH_COOKIE_NAME = "soho_refresh";
+export const DEVICE_COOKIE_NAME = "soho_device";
 export const CSRF_COOKIE_NAME = "soho_csrf";
 const LEGACY_COOKIE_NAME = "soho_session";
 const JWT_ISSUER = "soho-one";
@@ -30,14 +32,18 @@ type SessionTokens = {
   refreshToken: string;
   csrfToken: string;
   sessionId: string;
+  newDevice: boolean;
   expiresAt: Date;
   accessExpiresAt: Date;
 };
 
+type ResolvedCredential = { userId: string; email: string; name: string; mfaEnabled: boolean; sessionId?: string; apiTokenId?: string };
+const apiTokenPattern = /^soho_pat_([0-9a-f-]{36})\.([A-Za-z0-9_-]{43})$/;
+
 declare global {
   namespace Express {
     interface Request {
-      auth?: { userId: string; jti: string; sessionId: string; email: string; name: string; mfaEnabled: boolean };
+      auth?: { userId: string; jti: string; sessionId: string | null; email: string; name: string; mfaEnabled: boolean; authMethod: "session" | "api_token"; apiTokenId?: string };
       tenant?: { membership: AuthMembership; scope: RequestedScope };
       deployment?: { hostname: string; organisationId: string; isPrimary: boolean };
       requestId?: string;
@@ -84,16 +90,40 @@ export async function authenticate(request: Request, _response: Response, next: 
   try {
     const token = tokenFromRequest(request);
     if (!token) throw Object.assign(new Error("Authentication required."), { statusCode: 401, code: "UNAUTHENTICATED" });
+    if (token.startsWith("soho_pat_")) {
+      if (!["GET", "HEAD", "OPTIONS"].includes(request.method)) throw Object.assign(new Error("Personal API tokens are read-only; sign in with a session for changes."), { statusCode: 403, code: "API_TOKEN_READ_ONLY" });
+      const identity = await resolveRealtimeCredential(token);
+      if (!identity?.apiTokenId) throw Object.assign(new Error("API token is invalid, expired, or revoked."), { statusCode: 401, code: "INVALID_API_TOKEN" });
+      request.auth = { userId: identity.userId, jti: "", sessionId: null, email: identity.email, name: identity.name, mfaEnabled: identity.mfaEnabled, authMethod: "api_token", apiTokenId: identity.apiTokenId };
+      next(); return;
+    }
     const payload = jwt.verify(token, secret(), { issuer: JWT_ISSUER, audience: JWT_AUDIENCE, algorithms: ["HS256"] }) as JwtPayload;
     if (typeof payload.sub !== "string" || typeof payload.jti !== "string" || typeof payload.sid !== "string" || !uuidSchema.safeParse(payload.sid).success) {
       throw Object.assign(new Error("Invalid session token."), { statusCode: 401, code: "INVALID_SESSION" });
     }
-      const session = await pool.query<{ email: string; name: string; active: boolean; mfa_enabled: boolean }>("SELECT * FROM soho_session_user($1,$2)", [payload.jti, payload.sub]);
+    const session = await pool.query<{ email: string; name: string; active: boolean; mfa_enabled: boolean }>("SELECT * FROM soho_session_user($1,$2)", [payload.jti, payload.sub]);
     const row = session.rows[0];
     if (!row?.active) throw Object.assign(new Error("Session expired or revoked."), { statusCode: 401, code: "SESSION_REVOKED" });
-    request.auth = { userId: payload.sub, jti: payload.jti, sessionId: payload.sid, email: row.email, name: row.name, mfaEnabled: row.mfa_enabled };
+    request.auth = { userId: payload.sub, jti: payload.jti, sessionId: payload.sid, email: row.email, name: row.name, mfaEnabled: row.mfa_enabled, authMethod: "session" };
     next();
   } catch (error) { next(error); }
+}
+
+export async function resolveRealtimeCredential(token: string): Promise<(ResolvedCredential & { sessionId?: string; apiTokenId?: string }) | undefined> {
+  const apiToken = apiTokenPattern.exec(token);
+  const tokenId = apiToken?.[1]; const tokenSecret = apiToken?.[2];
+  if (tokenId && tokenSecret && uuidSchema.safeParse(tokenId).success) {
+    const result = await pool.query<{ user_id: string; email: string; name: string; mfa_enabled: boolean }>("SELECT * FROM public.soho_auth_api_token($1,$2)", [tokenId, digestRefreshSecret(tokenSecret)]);
+    const row = result.rows[0];
+    return row ? { userId: row.user_id, email: row.email, name: row.name, mfaEnabled: row.mfa_enabled, apiTokenId: tokenId } : undefined;
+  }
+  try {
+    const payload = jwt.verify(token, secret(), { issuer: JWT_ISSUER, audience: JWT_AUDIENCE, algorithms: ["HS256"] }) as JwtPayload;
+    if (typeof payload.sub !== "string" || typeof payload.jti !== "string" || typeof payload.sid !== "string" || !uuidSchema.safeParse(payload.sid).success) return undefined;
+    const result = await pool.query<{ email: string; name: string; active: boolean; mfa_enabled: boolean }>("SELECT * FROM public.soho_session_user($1,$2)", [payload.jti, payload.sub]);
+    const row = result.rows[0];
+    return row?.active ? { userId: payload.sub, email: row.email, name: row.name, mfaEnabled: row.mfa_enabled, sessionId: payload.sid } : undefined;
+  } catch { return undefined; }
 }
 
 export async function requireTenant(request: Request, response: Response, next: NextFunction): Promise<void> {
@@ -119,7 +149,7 @@ export async function requireTenant(request: Request, response: Response, next: 
   } catch (error) { next(error); }
 }
 
-export async function login(input: unknown, deploymentOrganisationId?: string, deviceLabel = "Browser", context?: { sourceIp?: string; userAgent?: string; requestId?: string }): Promise<SessionTokens> {
+export async function login(input: unknown, deploymentOrganisationId?: string, deviceLabel = "Browser", context?: { sourceIp?: string; userAgent?: string; requestId?: string; deviceKey?: string }): Promise<SessionTokens> {
   const credentials = loginSchema.parse(input);
   const result = await pool.query<{ id: string; email: string; name: string; password_hash: string; active: boolean; mfa_enabled: boolean; mfa_secret: string | null; mfa_secret_ciphertext: string | null }>("SELECT * FROM soho_login_user($1)", [credentials.email.toLowerCase()]);
   const user = result.rows[0];
@@ -149,9 +179,13 @@ export async function login(input: unknown, deploymentOrganisationId?: string, d
   const accessJti = randomUUID();
   const refreshSecret = randomBytes(32).toString("base64url");
   const expiresAt = new Date(Date.now() + ABSOLUTE_SESSION_MS);
-  const session = await pool.query<{ session_id: string }>("SELECT soho_create_session($1,$2,$3,$4,$5) AS session_id", [user.id, accessJti, expiresAt, digestRefreshSecret(refreshSecret), cleanDeviceLabel(deviceLabel)]);
+  const deviceKeyHash = context?.deviceKey ? createHash("sha256").update(`${user.id}\0${context.deviceKey}`).digest("hex") : null;
+  const session = await pool.query<{ session_id: string }>("SELECT soho_create_session($1,$2,$3,$4,$5,$6,$7::inet,$8,$9) AS session_id", [user.id, accessJti, expiresAt, digestRefreshSecret(refreshSecret), cleanDeviceLabel(deviceLabel), context?.userAgent ?? deviceLabel, context?.sourceIp ?? null, context?.requestId ?? null, deviceKeyHash]);
   const sessionId = session.rows[0]?.session_id;
   if (!sessionId) throw new Error("The database did not create an authentication session.");
+  const isNewDevice = context?.requestId
+    ? Boolean((await pool.query<{ is_new_device: boolean }>("SELECT public.soho_login_is_new_device($1,$2) AS is_new_device", [user.id, context.requestId])).rows[0]?.is_new_device)
+    : false;
   const accessExpiresAt = new Date(Date.now() + ACCESS_TOKEN_SECONDS * 1000);
   return {
     user: { id: user.id, email: user.email, name: user.name },
@@ -160,6 +194,7 @@ export async function login(input: unknown, deploymentOrganisationId?: string, d
     refreshToken: `${sessionId}.${refreshSecret}`,
     csrfToken: randomBytes(32).toString("base64url"),
     sessionId,
+    newDevice: isNewDevice,
     expiresAt,
     accessExpiresAt,
   };
@@ -212,6 +247,7 @@ export async function refreshSession(refreshToken: string | undefined): Promise<
     refreshToken: `${parts.sessionId}.${nextRefreshSecret}`,
     csrfToken: randomBytes(32).toString("base64url"),
     sessionId: parts.sessionId,
+    newDevice: false,
     expiresAt,
     accessExpiresAt,
   };
@@ -236,22 +272,50 @@ export function clearSessionCookies(response: Response): void {
 }
 
 export async function revokeCurrentSession(request: Request, response: Response): Promise<void> {
-  if (request.auth) await pool.query("SELECT soho_revoke_session($1,$2)", [request.auth.sessionId, request.auth.userId]);
+  if (request.auth?.sessionId) {
+    await pool.query("SELECT soho_revoke_session($1,$2)", [request.auth.sessionId, request.auth.userId]);
+    closeRealtimeConnectionsForSession(request.auth.sessionId);
+  }
   clearSessionCookies(response);
 }
 
 export async function revokeAllSessions(userId: string): Promise<number> {
+  const active = await pool.query<{ session_id: string }>("SELECT session_id FROM public.soho_list_sessions($1) WHERE active", [userId]);
   const result = await pool.query<{ soho_revoke_all_sessions: number }>("SELECT soho_revoke_all_sessions($1)", [userId]);
+  for (const row of active.rows) closeRealtimeConnectionsForSession(row.session_id);
   return Number(result.rows[0]?.soho_revoke_all_sessions ?? 0);
 }
 
-export async function listSessions(userId: string): Promise<Array<{ sessionId: string; deviceLabel: string; createdAt: Date; lastSeenAt: Date; expiresAt: Date; idleExpiresAt: Date; active: boolean }>> {
-  const result = await pool.query<{ session_id: string; device_label: string; created_at: Date; last_seen_at: Date; expires_at: Date; idle_expires_at: Date; active: boolean }>("SELECT * FROM soho_list_sessions($1)", [userId]);
-  return result.rows.map(row => ({ sessionId: row.session_id, deviceLabel: row.device_label, createdAt: row.created_at, lastSeenAt: row.last_seen_at, expiresAt: row.expires_at, idleExpiresAt: row.idle_expires_at, active: row.active }));
+export async function listSessions(userId: string): Promise<Array<{ sessionId: string; deviceLabel: string; userAgent: string | null; ipCoarse: string | null; createdAt: Date; lastSeenAt: Date; expiresAt: Date; idleExpiresAt: Date; revokedAt: Date | null; active: boolean }>> {
+  const result = await pool.query<{ session_id: string; device_label: string; user_agent: string | null; ip_coarse: string | null; created_at: Date; last_seen_at: Date; expires_at: Date; idle_expires_at: Date; revoked_at: Date | null; active: boolean }>("SELECT * FROM soho_list_sessions($1)", [userId]);
+  return result.rows.map(row => ({ sessionId: row.session_id, deviceLabel: row.device_label, userAgent: row.user_agent, ipCoarse: row.ip_coarse, createdAt: row.created_at, lastSeenAt: row.last_seen_at, expiresAt: row.expires_at, idleExpiresAt: row.idle_expires_at, revokedAt: row.revoked_at, active: row.active }));
 }
 
 export async function revokeSession(userId: string, sessionId: string): Promise<void> {
   await pool.query("SELECT soho_revoke_session($1,$2)", [sessionId, userId]);
+  closeRealtimeConnectionsForSession(sessionId);
+}
+
+export async function listSecurityEvents(userId: string) {
+  const result = await pool.query<{ event_id: string; event_type: string; occurred_at: Date; user_agent: string | null; ip_coarse: string | null }>("SELECT * FROM public.soho_list_security_events($1)", [userId]);
+  return result.rows.map(row => ({ id: row.event_id, eventType: row.event_type, occurredAt: row.occurred_at, userAgent: row.user_agent, ipCoarse: row.ip_coarse }));
+}
+
+export async function listApiTokens(userId: string) {
+  const result = await pool.query<{ id: string; name: string; token_prefix: string; created_at: Date; expires_at: Date; last_used_at: Date | null; active: boolean }>("SELECT * FROM public.soho_list_api_tokens($1)", [userId]);
+  return result.rows.map(row => ({ id: row.id, name: row.name, tokenPrefix: row.token_prefix, createdAt: row.created_at, expiresAt: row.expires_at, lastUsedAt: row.last_used_at, active: row.active }));
+}
+
+export async function createApiToken(userId: string, tokenId: string, name: string, tokenHash: string, tokenPrefix: string, expiresAt: Date) {
+  const result = await pool.query<{ id: string; name: string; token_prefix: string; created_at: Date; expires_at: Date }>("SELECT * FROM public.soho_create_api_token($1,$2,$3,$4,$5,$6)", [tokenId, userId, name, tokenHash, tokenPrefix, expiresAt]);
+  const row = result.rows[0];
+  return row ? { id: row.id, name: row.name, tokenPrefix: row.token_prefix, createdAt: row.created_at, expiresAt: row.expires_at, lastUsedAt: null } : undefined;
+}
+
+export async function revokeApiToken(userId: string, tokenId: string): Promise<boolean> {
+  const result = await pool.query<{ soho_revoke_api_token: boolean }>("SELECT public.soho_revoke_api_token($1,$2)", [userId, tokenId]);
+  closeRealtimeConnectionsForApiToken(tokenId);
+  return Boolean(result.rows[0]?.soho_revoke_api_token);
 }
 
 function sameSecret(left: string | undefined, right: string | undefined): boolean {
