@@ -1,0 +1,42 @@
+services:
+  db:
+    restart: always
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+    networks:
+      - soho-internal
+
+  api:
+    restart: always
+    environment:
+      NODE_ENV: production
+      TRUST_PROXY: ${TRUST_PROXY:-true}
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 1G
+    networks:
+      - soho-internal
+
+  web:
+    restart: always
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256M
+    networks:
+      - soho-internal
+
+networks:
+  soho-internal:
+    name: soho-one-internal-prod
+    driver: bridge
+
+volumes:
+  soho-postgres:
+    name: soho-one-postgres-prod

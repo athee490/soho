@@ -31,8 +31,10 @@ app.use(express.json({ limit: process.env.JSON_BODY_LIMIT ?? "1mb", strict: true
 app.use(cookieParser());
 app.use(enforceTrustedOrigin);
 
-app.get("/api/v1/health", (_request, response) => response.json({ status: "ok", service: "soho-one-api", time: new Date().toISOString() }));
-app.get("/api/v1/ready", async (_request, response) => { try { const db = await healthQuery(); response.json({ status: "ready", database: "ok", time: db.now }); } catch { response.status(503).json({ status: "not_ready", database: "unavailable" }); } });
+const healthHandler = (_request: Request, response: Response) => response.json({ status: "ok", service: "soho-one-api", time: new Date().toISOString() });
+const readinessHandler = async (_request: Request, response: Response) => { try { const db = await healthQuery(); response.json({ status: "ready", database: "ok", time: db.now }); } catch { response.status(503).json({ status: "not_ready", database: "unavailable" }); } };
+app.get(["/health", "/api/health", "/api/v1/health"], healthHandler);
+app.get(["/ready", "/api/ready", "/api/v1/ready"], readinessHandler);
 
 const loginLimiter = createFixedWindowLimiter(Number(process.env.LOGIN_MAX_ATTEMPTS ?? 8), Number(process.env.LOGIN_WINDOW_MS ?? 900_000));
 app.post("/api/v1/auth/login", loginLimiter, async (request, response, next) => { try { const result = await login(request.body); setSessionCookie(response, result.token, result.expiresAt); const memberships = await pool.query(`SELECT organisation_id AS "organisationId", organisation_name AS "organisationName", workspace_id AS "workspaceId", workspace_name AS "workspaceName", role, branch_ids AS "branchIds" FROM soho_list_memberships($1)`, [result.user.id]); response.json({ user: result.user, memberships: memberships.rows, expiresAt: result.expiresAt.toISOString() }); } catch (error) { next(error); } });
