@@ -102,7 +102,8 @@ export default function App() {
       const version = Number(row.version ?? 1);
       const target = mapping[collection];
       const deskStatus: Record<string, string> = { Open: "open", "In progress": "in_progress", "Pending customer": "pending", Resolved: "resolved", Closed: "closed" };
-      const normalizedChanges = target.module === "desk" ? { ...changes, ...(typeof changes.status === "string" && deskStatus[changes.status] ? { status: deskStatus[changes.status] } : {}), ...(typeof changes.priority === "string" ? { priority: changes.priority.toLowerCase() } : {}) } : changes;
+      const projectStatus: Record<string, string> = { Backlog: "Open", "In progress": "In progress", Review: "Review", Blocked: "Blocked", Done: "Complete" };
+      const normalizedChanges = target.module === "desk" ? { ...changes, ...(typeof changes.status === "string" && deskStatus[changes.status] ? { status: deskStatus[changes.status] } : {}), ...(typeof changes.priority === "string" ? { priority: changes.priority.toLowerCase() } : {}) } : target.module === "projects" && target.entity === "task" ? { ...changes, ...(typeof changes.status === "string" && projectStatus[changes.status] ? { status: projectStatus[changes.status] } : {}) } : changes;
       void persistPatch(collection, id, normalizedChanges, version, membership).then(() => refreshWorkspace(membership)).then(workspace => { setServerData(workspace); showToast("Saved by the organisation API."); }).catch(error => showToast(error instanceof Error ? error.message : "The server rejected this update."));
       return;
     }
@@ -317,7 +318,8 @@ export default function App() {
       if (module === "projects" && (entity === "task" || entity === "task from message")) {
         const sourceMessageId = String(values.sourceMessageId || "");
         if (sourceMessageId && data.tasks.some(task => (task as DemoState["tasks"][number] & { sourceMessageId?: string }).sourceMessageId === sourceMessageId)) throw new Error("A project task for this message already exists.");
-        const task = { ...base, key: `SOH-${219 + data.tasks.length}`, title: String(values.title), project: String(values.project || "Meridian onboarding"), assignee: String(values.assignee || "Ananya Shah"), status: "Backlog" as const, priority: String(values.priority || "Medium") as "Low" | "Medium" | "High", dueDate: String(values.dueDate || new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10)), estimate: Number(values.estimate || 2), ...(sourceMessageId ? { sourceMessageId } : {}) };
+        const selectedProject = data.projects.find(project => project.id === String(values.project) || project.name === String(values.project));
+        const task = { ...base, key: `SOH-${219 + data.tasks.length}`, title: String(values.title), project: selectedProject?.name ?? String(values.project || "Meridian onboarding"), assignee: String(values.assignee || "Ananya Shah"), status: "Backlog" as const, priority: String(values.priority || "Medium") as "Low" | "Medium" | "High", dueDate: String(values.dueDate || new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10)), estimate: Number(values.estimate || 2), ...(selectedProject ? { projectId: selectedProject.id } : {}), ...(sourceMessageId ? { sourceMessageId } : {}) };
         setData(previous => ({ ...previous, tasks: [task, ...previous.tasks], audit: [audit("Task", `Created ${task.key}${sourceMessageId ? " from a selected Cliq message" : ""}`), ...previous.audit] })); showToast(`${task.key} created in ${task.project}.`); return;
       }
       if (module === "cliq" && entity === "message") {

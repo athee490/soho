@@ -51,6 +51,10 @@ export async function loadWorkspace(scope: ApiScope): Promise<DemoState> {
       value.priority = priorityLabels[String(value.priority)] ?? value.priority ?? "Normal";
       value.key = value.key ?? record.recordKey ?? `SD-${record.id.slice(-6)}`;
     }
+    if (record.module === "projects" && record.entity === "task") {
+      const statusLabels: Record<string, string> = { Open: "Backlog", "In progress": "In progress", Review: "Review", Blocked: "Backlog", Complete: "Done" };
+      value.status = statusLabels[String(value.status)] ?? value.status ?? "Backlog";
+    }
     if (record.module === "cliq" && record.entity === "message") {
       value.channel = value.channel ?? value.channelName ?? value.channelId ?? "general";
       value.sender = value.sender ?? "Workspace member";
