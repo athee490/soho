@@ -13,6 +13,9 @@ if (password.length < 14 || !/[A-Z]/.test(password) || !/[a-z]/.test(password) |
 const client = await pool.connect();
 try {
   await client.query("BEGIN");
+  await client.query("INSERT INTO install_state (id) VALUES (true) ON CONFLICT (id) DO NOTHING");
+  const installState = await client.query<{ owner_user_id: string | null; completed_at: Date | null }>("SELECT owner_user_id, completed_at FROM install_state WHERE id=true FOR UPDATE");
+  if (installState.rows[0]?.owner_user_id || installState.rows[0]?.completed_at) throw new Error("Bootstrap has already completed. Use the authenticated administration workflow for additional users.");
   const count = await client.query<{ count: string }>("SELECT count(*)::text AS count FROM users");
   if (Number(count.rows[0]?.count ?? 0) !== 0) throw new Error("Bootstrap is only allowed when no users exist. Use the authenticated administration workflow for additional users.");
   const passwordHash = await bcrypt.hash(password, 12);
@@ -22,6 +25,7 @@ try {
   const branch = await client.query<{ id: string }>("INSERT INTO branches (organisation_id,workspace_id,name,state_code) VALUES ($1,$2,$3,$4) RETURNING id::text", [organisation.rows[0]!.id, workspace.rows[0]!.id, "Head office", "29"]);
   await client.query("INSERT INTO memberships (user_id,organisation_id,workspace_id,role,branch_ids) VALUES ($1,$2,$3,'super_admin',$4::uuid[])", [user.rows[0]!.id, organisation.rows[0]!.id, workspace.rows[0]!.id, [branch.rows[0]!.id]]);
   await client.query("INSERT INTO organisation_settings (organisation_id,workspace_id,settings,version,updated_by) VALUES ($1,$2,$3::jsonb,1,$4)", [organisation.rows[0]!.id, workspace.rows[0]!.id, JSON.stringify({ legalName: organisationName, currency: "INR", timeZone: "Asia/Kolkata", gstEnabled: true, gstin: "", placeOfSupply: "Karnataka", defaultGstRate: 18, taxMode: "CGST_SGST", financialYearStartMonth: 4, invoicePrefix: "INV" }), user.rows[0]!.id]);
+  await client.query("UPDATE install_state SET owner_user_id=$1, completed_at=now(), updated_at=now() WHERE id=true", [user.rows[0]!.id]);
   await client.query("COMMIT");
   console.info(`Bootstrap complete for ${email}. Organisation ${organisation.rows[0]!.id}; workspace ${workspace.rows[0]!.id}; branch ${branch.rows[0]!.id}. Store those IDs securely; the password is never logged.`);
 } catch (error) { await client.query("ROLLBACK").catch(() => undefined); throw error; }

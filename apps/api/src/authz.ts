@@ -45,3 +45,24 @@ export function assertPermission(permissions: readonly string[], permission: str
     throw error;
   }
 }
+
+export type PolicyContext = {
+  permissions: readonly string[];
+  organisationId: string;
+  workspaceId: string;
+  resourceOrganisationId: string;
+  resourceWorkspaceId: string;
+  resourceBranchId?: string | null;
+  allowedBranchIds?: readonly string[];
+  ownerId?: string;
+  subjectId?: string;
+  recordState?: string;
+};
+
+export function evaluatePolicy(permission: string, context: PolicyContext): boolean {
+  if (context.organisationId !== context.resourceOrganisationId || context.workspaceId !== context.resourceWorkspaceId) return false;
+  if (context.resourceBranchId && context.allowedBranchIds?.length && !context.allowedBranchIds.includes(context.resourceBranchId)) return false;
+  if (context.ownerId && context.subjectId && context.ownerId !== context.subjectId && !hasPermission(context.permissions, `${permission}:all`)) return false;
+  if (context.recordState === "Posted" && ["update", "delete"].some(action => permission.endsWith(`:${action}`))) return false;
+  return hasPermission(context.permissions, permission);
+}
