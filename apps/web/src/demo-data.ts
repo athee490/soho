@@ -106,6 +106,10 @@ export const DEMO_STATE: DemoState = {
     { ...base("ticket-2"), key: "SD-283", subject: "Add a second warehouse location", customer: "Nila Works Studio", requester: "Arjun P.", queue: "Product support", assignee: "Rohan Das", priority: "Normal", status: "Pending customer", firstResponseDue: "2026-12-15T12:00:00.000Z", resolutionDue: "2026-12-20T12:00:00.000Z", updatedAt: "2026-12-16T06:45:00.000Z" },
     { ...base("ticket-3"), key: "SD-282", subject: "Team member invite link expired", customer: "Meridian Health", requester: "Mira Rao", queue: "Access", assignee: "Unassigned", priority: "Urgent", status: "Open", firstResponseDue: "2026-12-16T10:30:00.000Z", resolutionDue: "2026-12-17T10:30:00.000Z", updatedAt: "2026-12-16T08:10:00.000Z" },
   ],
+  comments: [
+    { ...base("comment-1"), ticketId: "ticket-1", author: "Kavya S.", body: "We’re seeing an issue in the invoice preview and need the GST components shown separately.", kind: "Reply", occurredAt: "2026-12-16T08:42:00.000Z" },
+    { ...base("comment-2"), ticketId: "ticket-1", author: "Kabir Iyer", body: "I’m checking the tax summary configuration. I’ll share an update shortly.", kind: "Internal note", occurredAt: "2026-12-16T09:05:00.000Z" },
+  ],
   projects: [
     { ...base("project-1"), key: "PRJ-24", name: "Meridian onboarding", owner: "Ananya Shah", customer: "Meridian Health", status: "On track", progress: 68, dueDate: "2027-01-16", members: 5 },
     { ...base("project-2"), key: "PRJ-23", name: "Inventory workspace refresh", owner: "Karan Rao", customer: "Internal", status: "At risk", progress: 42, dueDate: "2026-12-29", members: 4 },

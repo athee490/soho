@@ -37,7 +37,7 @@ export const apiClient = {
 };
 
 export async function loadWorkspace(scope: ApiScope): Promise<DemoState> {
-  const blank: DemoState = { parties: [], items: [], warehouses: [], invoices: [], estimates: [], bills: [], expenses: [], payments: [], journals: [], leads: [], contacts: [], deals: [], activities: [], employees: [], departments: [], attendance: [], payrollLite: [], leaveRequests: [], movements: [], purchaseOrders: [], tickets: [], projects: [], tasks: [], messages: [], mail: [], audit: [] };
+  const blank: DemoState = { parties: [], items: [], warehouses: [], invoices: [], estimates: [], bills: [], expenses: [], payments: [], journals: [], leads: [], contacts: [], deals: [], activities: [], employees: [], departments: [], attendance: [], payrollLite: [], leaveRequests: [], movements: [], purchaseOrders: [], tickets: [], comments: [], projects: [], tasks: [], messages: [], mail: [], audit: [] };
   const modules = ["books", "crm", "people", "inventory", "desk", "projects", "cliq", "mail"];
   const recordsByModule = await Promise.all(modules.map(async module => {
     try { return await apiClient.list(module, scope); } catch (error) { if (error instanceof Error && /permission|forbidden/i.test(error.message)) return []; throw error; }
@@ -92,6 +92,7 @@ export async function loadWorkspace(scope: ApiScope): Promise<DemoState> {
     movements: select("inventory", "stockMovement") as unknown as DemoState["movements"],
     purchaseOrders: select("inventory", "purchaseOrder") as unknown as DemoState["purchaseOrders"],
     tickets: select("desk", "ticket") as unknown as DemoState["tickets"],
+    comments: select("desk", "comment") as unknown as DemoState["comments"],
     projects: select("projects", "project") as unknown as DemoState["projects"],
     tasks: select("projects", "task") as unknown as DemoState["tasks"],
     messages: select("cliq", "message") as unknown as DemoState["messages"],
