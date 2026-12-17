@@ -18,6 +18,7 @@ const SettingsScreen = lazy(() => import("./modules/settings").then(module => ({
 import type { CollectionKey, ScreenActions } from "./modules/types";
 import { apiClient, loadWorkspace, type ApiScope, type Membership, type SessionInfo } from "./api-client";
 import { LoginScreen } from "./login-screen";
+import { AccountSecurityModal } from "./account-security";
 import { persistCreate, persistPatch, refreshWorkspace } from "./server-workflows";
 import { NotificationsPanel, QuickCreatePanel } from "./global-actions";
 import { assertProductionAuthMode, SERVER_MODE } from "./runtime-mode";
@@ -57,6 +58,7 @@ export default function App() {
   const [role, setRole] = useState<RoleKey>(currentRole);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [accountSecurityOpen, setAccountSecurityOpen] = useState(false);
   const [organisationMenuOpen, setOrganisationMenuOpen] = useState(false);
   const [dialog, setDialog] = useState<{ module: ModuleKey; entity: string } | null>(null);
   const [quickCreateOpen, setQuickCreateOpen] = useState(false);
@@ -66,6 +68,7 @@ export default function App() {
   const [toast, setToast] = useState("");
   const acceptSession = (session: SessionInfo) => {
     setApiSession(session);
+    if (session.mfaRequired && !session.mfaEnabled) setAccountSecurityOpen(true);
     setAuthError("");
     const selected = session.memberships[0] ?? null;
     setMembership(selected);
@@ -423,6 +426,8 @@ export default function App() {
     {quickCreateOpen && <QuickCreatePanel active={active} onClose={() => setQuickCreateOpen(false)} onOpen={openQuickAction} />}
     {searchOpen && <div className="modal-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) setSearchOpen(false); }}><section className="modal" role="dialog" aria-modal="true" aria-label="Global search" style={{ maxWidth: 620, alignSelf: "start", marginTop: "10vh", padding: 12 }}><label className="field-search" style={{ width: "100%", height: 43 }}><Search /><input autoFocus value={searchText} onChange={event => setSearchText(event.target.value)} placeholder="Search authorised workspace records…" aria-label="Search authorised workspace records" /><button className="icon-button" style={{ width: 25, height: 25 }} onClick={() => setSearchOpen(false)} aria-label="Close search"><X /></button></label><div style={{ padding: "9px 2px 4px" }}>{searchText.trim() === "" ? <div className="empty-state" style={{ padding: 22 }}>Search is scoped to your current organisation and visible modules. Try a customer, invoice, ticket or task.</div> : searchResults.length === 0 ? <div className="empty-state">No authorised records matched “{searchText}”.</div> : searchResults.map(result => <button key={`${result.module}-${result.id}`} className="panel-list-row" style={{ width: "100%", border: 0, background: "transparent", textAlign: "left", cursor: "pointer", padding: "11px 8px" }} onClick={() => { setActive(result.module); setSearchOpen(false); }}><span><strong>{result.title}</strong><span>{result.detail}</span></span><span className="tag">{moduleNames[result.module]}</span></button>)}</div><div className="project-meta" style={{ padding: "8px 8px 2px" }}>Press Esc to close · ⌘K to open</div></section></div>}
     {toast && <div className="toast" role="status">{toast}</div>}
+    {SERVER_MODE && <button className="button" style={{ position: "fixed", right: 18, bottom: 18, zIndex: 25, boxShadow: "0 8px 24px rgba(15,42,90,.18)" }} onClick={() => setAccountSecurityOpen(true)}><ShieldCheck size={14} />Account security</button>}
+    {accountSecurityOpen && <AccountSecurityModal mfaEnabled={apiSession?.mfaEnabled ?? false} mfaRequired={apiSession?.mfaRequired ?? false} onClose={() => setAccountSecurityOpen(false)} onPasswordChanged={() => { setAccountSecurityOpen(false); setApiSession(null); setMembership(null); setAuthError("Security settings changed. Sign in again."); setAuthLoading(false); }} />}
   </div>;
 }
 

@@ -38,7 +38,12 @@ export async function withTenant<T>(membership: AuthMembership, scope: Requested
 export async function findMembership(userId: string, organisationId: string, workspaceId: string): Promise<AuthMembership | undefined> {
   const result = await pool.query<{ user_id: string; organisation_id: string; workspace_id: string; branch_ids: string[]; role: AuthMembership["role"]; active: boolean }>("SELECT * FROM soho_find_membership($1,$2,$3)", [userId, organisationId, workspaceId]);
   const row = result.rows[0];
-  return row ? { userId: row.user_id, organisationId: row.organisation_id, workspaceId: row.workspace_id, branchIds: row.branch_ids ?? [], role: row.role, active: row.active } : undefined;
+  return row ? { userId: row.user_id, organisationId: row.organisation_id, workspaceId: row.workspace_id, branchIds: row.branch_ids ?? [], role: row.role, active: row.active, permissions: [] } : undefined;
+}
+
+export async function loadEffectivePermissions(userId: string, organisationId: string, workspaceId: string, branchId?: string): Promise<string[]> {
+  const result = await pool.query<{ permissions: string[] }>("SELECT public.soho_effective_permissions($1,$2,$3,$4) AS permissions", [organisationId, workspaceId, userId, branchId ?? null]);
+  return result.rows[0]?.permissions ?? [];
 }
 
 export async function healthQuery(): Promise<{ now: string; database: string }> {

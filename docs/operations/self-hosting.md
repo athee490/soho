@@ -13,7 +13,7 @@ cp .env.example .env
 openssl rand -hex 32   # generate separate values for POSTGRES_PASSWORD, SOHO_APP_DB_PASSWORD, and JWT_SECRET
 ```
 
-Set each generated value separately in `.env`; do not reuse values. Set `BOOTSTRAP_OWNER_EMAIL`, `BOOTSTRAP_OWNER_NAME`, and a strong one-time `BOOTSTRAP_OWNER_PASSWORD`. Keep `.env` private and never commit it. If database credentials contain URL-reserved characters, percent-encode them in the connection URL. For a public host, add its exact origin to `APP_ORIGINS`, set `SOHO_WEB_PORT` only for the local listener, and terminate HTTPS at a maintained reverse proxy. Configure forwarded headers only when the API is reachable exclusively through that trusted proxy.
+Set each generated value separately in `.env`; do not reuse values. Set `SOHO_PUBLIC_HOSTNAME` to the exact primary DNS hostname and set `BOOTSTRAP_OWNER_EMAIL`, `BOOTSTRAP_OWNER_NAME`, and a strong one-time `BOOTSTRAP_OWNER_PASSWORD`. Keep `.env` private and never commit it. If database credentials contain URL-reserved characters, percent-encode them in the connection URL. For a public host, add its exact origin to `APP_ORIGINS`, set `SOHO_WEB_PORT` only for the local listener, and terminate HTTPS at a maintained reverse proxy. Configure forwarded headers only when the API is reachable exclusively through that trusted proxy.
 
 ## Initial deployment
 
@@ -35,6 +35,12 @@ docker compose up -d api web
 The migration role is a maintenance credential with schema privileges. The API uses `DATABASE_URL` with the separate `soho_app` role; migrations enable forced row-level security on business data. After the initial bootstrap, remove or unset the one-time owner password and keep the migration URL unavailable to the running API. The bootstrap command refuses to run if any user already exists.
 
 Open `http://localhost:${SOHO_WEB_PORT:-3000}` for a local smoke test. The API probes are `GET /api/v1/health` (process liveness) and `GET /api/v1/ready` (database readiness). Compose waits for readiness before starting the web service. Validate sign-in, organisation switching, an authorised record create, an unauthorised operation, and a logout/session revocation before allowing business users in.
+
+## Deployment host identity
+
+The API accepts the exact `SOHO_PUBLIC_HOSTNAME` as the configured primary host and binds it to the organisation created by owner bootstrap. Bootstrap prints a one-time TXT challenge. Publish it at `_soho-verification.<hostname>`, sign in through the primary host, then verify it with `POST /api/v1/admin/deployment-domains/<hostname>/verify`. The database stores the verification timestamp and only the challenge digest.
+
+An organisation super administrator can add a custom hostname with `POST /api/v1/admin/deployment-domains` using `{"hostname":"alias.example.com"}`. Publish the returned TXT record, then call the same verify route for that hostname. Unverified aliases and unknown Host headers are rejected. To serve a verified alias, add a matching site block to the trusted reverse proxy and add its exact browser origin to `APP_ORIGINS` when the client is cross-origin. Keep the proxy's `Host` header intact.
 
 ## Development
 

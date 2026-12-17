@@ -10,6 +10,7 @@
     "db:migrate": "node dist/migrate.js",
     "bootstrap": "node dist/bootstrap.js",
     "user:reset-password": "node dist/reset-password.js",
+    "user:reset-mfa": "node dist/reset-mfa.js",
     "seed:demo": "node dist/seed-demo.js",
     "build": "tsc -p tsconfig.json",
     "test": "vitest run",
@@ -18,6 +19,7 @@
   },
   "dependencies": {
     "@soho/contracts": "workspace:*",
+    "argon2": "^0.45.3",
     "bcryptjs": "^2.4.3",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.5",

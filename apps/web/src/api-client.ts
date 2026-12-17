@@ -2,18 +2,57 @@ import type { DemoState, ModuleKey, RoleKey } from "@soho/contracts";
 
 export type Membership = { organisationId: string; organisationName: string; workspaceId: string; workspaceName: string; role: RoleKey; branchIds: string[] };
 export type ApiUser = { id: string; email: string; name: string };
-export type SessionInfo = { user: ApiUser; memberships: Membership[] };
+export type SessionInfo = { user: ApiUser; memberships: Membership[]; mfaEnabled: boolean; mfaRequired: boolean; mfaRequiredRoles?: string[] };
 export type ApiScope = { organisationId: string; workspaceId: string; branchId?: string };
 export type ApiRecord = { id: string; module: ModuleKey; entity: string; recordKey?: string | null; data: Record<string, unknown>; version: number; createdAt: string; updatedAt: string; branchId?: string | null };
 export type CursorPage<T> = { data: T[]; nextCursor: string | null; limit: number };
+export type MemberSummary = { userId: string; email: string; name: string; role: RoleKey; branchIds: string[]; active: boolean; lastLogin: string | null; activeSessions: number };
+export type MemberDetail = { userId: string; email: string; name: string; accountActive: boolean; isOwner: boolean; lastLogin: string | null; memberships: { workspaceId: string; workspaceName: string; role: RoleKey; branchIds: string[]; active: boolean }[]; sessions: { deviceLabel: string | null; createdAt: string; lastSeenAt: string; expiresAt: string; active: boolean }[] };
+export type WorkspaceScope = { id: string; name: string; branches: { id: string; name: string }[] };
+export type MemberInvitation = { id: string; email: string | null; role: RoleKey; branchIds: string[]; expiresAt: string; uses: number; maxUses: number; revokedAt: string | null; createdAt: string; status: "revoked" | "claimed" | "expired" | "pending" };
+export type Reauthentication = { currentPassword: string; otp?: string };
+export type InvitationIssue = { data: { id: string; email: string | null; role: RoleKey; branchIds: string[]; expiresAt: string; token: string; claimPath: string; shortUrl: string }; warning: string };
 const baseUrl = import.meta.env.VITE_API_BASE_URL ?? "";
 
+function cookieValue(name: string): string | undefined {
+  if (typeof document === "undefined") return undefined;
+  const item = document.cookie.split(";").map(value => value.trim()).find(value => value.startsWith(`${name}=`));
+  return item ? decodeURIComponent(item.slice(name.length + 1)) : undefined;
+}
+
+let refreshInFlight: Promise<boolean> | null = null;
+function refreshAccess(): Promise<boolean> {
+  if (!refreshInFlight) {
+    refreshInFlight = (async () => {
+      const headers = new Headers({ Accept: "application/json" });
+      const csrf = cookieValue("soho_csrf");
+      if (csrf) headers.set("X-CSRF-Token", csrf);
+      try {
+        const response = await fetch(`${baseUrl}/api/v1/auth/refresh`, { method: "POST", headers, credentials: "include" });
+        return response.ok;
+      } catch { return false; }
+    })().finally(() => { refreshInFlight = null; });
+  }
+  return refreshInFlight;
+}
+
 async function request<T>(path: string, options: RequestInit = {}, scope?: ApiScope): Promise<T> {
-  const headers = new Headers(options.headers);
-  headers.set("Accept", "application/json");
-  if (options.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
-  if (scope) { headers.set("X-Organisation-Id", scope.organisationId); headers.set("X-Workspace-Id", scope.workspaceId); if (scope.branchId) headers.set("X-Branch-Id", scope.branchId); }
-  const response = await fetch(`${baseUrl}${path}`, { ...options, headers, credentials: "include" });
+  const send = () => {
+    const headers = new Headers(options.headers);
+    headers.set("Accept", "application/json");
+    if (options.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+    if (scope) { headers.set("X-Organisation-Id", scope.organisationId); headers.set("X-Workspace-Id", scope.workspaceId); if (scope.branchId) headers.set("X-Branch-Id", scope.branchId); }
+    const method = (options.method ?? "GET").toUpperCase();
+    if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
+      const csrf = cookieValue("soho_csrf");
+      if (csrf) headers.set("X-CSRF-Token", csrf);
+    }
+    return fetch(`${baseUrl}${path}`, { ...options, headers, credentials: "include" });
+  };
+  let response = await send();
+  if (response.status === 401 && !path.endsWith("/auth/login") && !path.endsWith("/auth/refresh")) {
+    if (await refreshAccess()) response = await send();
+  }
   if (response.status === 204) return undefined as T;
   const payload = await response.json().catch(() => ({})) as { error?: { message?: string }; [key: string]: unknown };
   if (!response.ok) throw new Error(payload.error?.message ?? `Request failed (${response.status}).`);
@@ -21,7 +60,13 @@ async function request<T>(path: string, options: RequestInit = {}, scope?: ApiSc
 }
 
 export const apiClient = {
-  login: (email: string, password: string) => request<SessionInfo & { expiresAt: string }>("/api/v1/auth/login", { method: "POST", body: JSON.stringify({ email, password }) }),
+  login: (email: string, password: string, secondFactor?: string) => request<SessionInfo & { expiresAt: string }>("/api/v1/auth/login", { method: "POST", body: JSON.stringify({ email, password, ...(secondFactor ? /^\d{6}$/.test(secondFactor) ? { otp: secondFactor } : { recoveryCode: secondFactor } : {}) }) }),
+  setupMfa: (currentPassword: string, currentOtp?: string) => request<{ data: { secret: string; issuer: string; account: string; otpauth: string }; warning: string }>("/api/v1/auth/mfa/setup", { method: "POST", body: JSON.stringify({ currentPassword, ...(currentOtp ? { currentOtp } : {}) }) }),
+  enableMfa: (currentPassword: string, secret: string, code: string, currentOtp?: string) => request<{ success: true; codes: string[]; message: string }>("/api/v1/auth/mfa/enable", { method: "POST", body: JSON.stringify({ currentPassword, secret, code, ...(currentOtp ? { currentOtp } : {}) }) }),
+  disableMfa: (currentPassword: string, secondFactor: string) => request<{ success: true; message: string }>("/api/v1/auth/mfa/disable", { method: "POST", body: JSON.stringify({ currentPassword, ...(/^\d{6}$/.test(secondFactor) ? { otp: secondFactor } : { recoveryCode: secondFactor }) }) }),
+  changePassword: (currentPassword: string, newPassword: string, otp?: string) => request<{ success: true; message: string }>("/api/v1/auth/password/change", { method: "POST", body: JSON.stringify({ currentPassword, newPassword, ...(otp ? { otp } : {}) }) }),
+  issueRecoveryCodes: (currentPassword: string, otp?: string) => request<{ data: { codes: string[]; expiresAt: string }; warning: string }>("/api/v1/auth/recovery-codes", { method: "POST", body: JSON.stringify({ currentPassword, ...(otp ? { otp } : {}) }) }),
+  recoverPassword: (email: string, recoveryCode: string, newPassword: string) => request<{ success: true; message: string }>("/api/v1/auth/recovery/complete", { method: "POST", body: JSON.stringify({ email, recoveryCode, newPassword }) }),
   me: () => request<SessionInfo>("/api/v1/auth/me"),
   logout: () => request<{ success: true }>("/api/v1/auth/logout", { method: "POST" }),
   list: async (module: string, scope: ApiScope, cursor?: string) => (await request<CursorPage<ApiRecord>>(`/api/v1/records?module=${encodeURIComponent(module)}&limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, {}, scope)).data,
@@ -34,6 +79,17 @@ export const apiClient = {
   transferInventory: (data: { itemId: string; fromWarehouseId: string; toWarehouseId: string; quantity: number; reference?: string; reason: string }, scope: ApiScope) => request<{ data: ApiRecord[] }>("/api/v1/inventory/transfers", { method: "POST", body: JSON.stringify(data) }, scope),
   getSettings: (scope: ApiScope) => request<{ data: Record<string, unknown>; version: number }>("/api/v1/settings", {}, scope),
   saveSettings: (settings: Record<string, unknown>, expectedVersion: number, scope: ApiScope) => request<{ data: Record<string, unknown>; version: number }>("/api/v1/settings", { method: "PATCH", body: JSON.stringify({ settings, expectedVersion }) }, scope),
+  listMembers: (q: string, scope: ApiScope) => request<{ data: MemberSummary[] }>(`/api/v1/admin/members?q=${encodeURIComponent(q)}&limit=200`, {}, scope),
+  getMember: (userId: string, scope: ApiScope) => request<{ data: MemberDetail }>(`/api/v1/admin/members/${encodeURIComponent(userId)}`, {}, scope),
+  listMemberScopes: (scope: ApiScope) => request<{ data: WorkspaceScope[] }>("/api/v1/admin/member-scopes", {}, scope),
+  listInvitations: (scope: ApiScope) => request<{ data: MemberInvitation[] }>("/api/v1/admin/invitations", {}, scope),
+  createInvitation: (input: Reauthentication & { email?: string; role: Exclude<RoleKey, "super_admin">; branchIds: string[]; expiresInHours: number }, scope: ApiScope) => request<InvitationIssue>("/api/v1/invitations", { method: "POST", body: JSON.stringify(input) }, scope),
+  resendInvitation: (id: string, input: Reauthentication & { expiresInHours: number }, scope: ApiScope) => request<{ data: { id: string; token: string; claimPath: string; shortUrl: string; expiresAt: string }; warning: string }>(`/api/v1/admin/invitations/${encodeURIComponent(id)}/resend`, { method: "POST", body: JSON.stringify(input) }, scope),
+  revokeInvitation: (id: string, input: Reauthentication, scope: ApiScope) => request<{ success: true }>(`/api/v1/invitations/${encodeURIComponent(id)}/revoke`, { method: "POST", body: JSON.stringify(input) }, scope),
+  updateMember: (userId: string, input: Reauthentication & { role?: Exclude<RoleKey, "super_admin">; branchIds?: string[]; active?: boolean }, scope: ApiScope) => request<{ data: { userId: string; role: RoleKey; branchIds: string[]; active: boolean } }>(`/api/v1/admin/members/${encodeURIComponent(userId)}`, { method: "PATCH", body: JSON.stringify(input) }, scope),
+  assignMemberWorkspace: (userId: string, input: Reauthentication & { workspaceId: string; role: Exclude<RoleKey, "super_admin">; branchIds: string[] }, scope: ApiScope) => request<{ success: true }>(`/api/v1/admin/members/${encodeURIComponent(userId)}/workspaces`, { method: "POST", body: JSON.stringify(input) }, scope),
+  removeMember: (userId: string, input: Reauthentication, scope: ApiScope) => request<{ success: true; message: string }>(`/api/v1/admin/members/${encodeURIComponent(userId)}`, { method: "DELETE", body: JSON.stringify(input) }, scope),
+  transferOwner: (userId: string, input: Reauthentication, scope: ApiScope) => request<{ success: true; message: string }>(`/api/v1/admin/members/${encodeURIComponent(userId)}/transfer-owner`, { method: "POST", body: JSON.stringify(input) }, scope),
   readiness: () => request<{ status: string; database?: string }>("/api/v1/ready"),
 };
 

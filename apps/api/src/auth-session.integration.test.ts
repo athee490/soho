@@ -1,0 +1,745 @@
+import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
+import { createServer as createTcpServer } from "node:net";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import jwt from "jsonwebtoken";
+import { Pool, type PoolClient } from "pg";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { generateTotpSecret, totpCode } from "./mfa.js";
+import { ROLE_PERMISSIONS, type RoleKey } from "./authz.js";
+import { hashPassword } from "./password.js";
+
+const testDatabaseUrl = process.env.TEST_DATABASE_URL;
+const appDatabaseUrl = process.env.TEST_APP_DATABASE_URL ?? testDatabaseUrl;
+const apiDirectory = resolve(fileURLToPath(new URL("..", import.meta.url)));
+const pool = testDatabaseUrl ? new Pool({ connectionString: testDatabaseUrl, max: 5 }) : undefined;
+const jwtSecret = "soho-test-jwt-secret-with-over-32-characters-00000000";
+const primaryHost = "primary.example.test";
+let lockClient: PoolClient | undefined;
+let apiProcess: ReturnType<typeof spawn> | undefined;
+let apiOutput = "";
+let apiPort = 0;
+
+type CookieJar = Record<string, string>;
+type HttpResult = { status: number; data: any; headers: IncomingHttpHeaders; cookies: CookieJar };
+
+function cookieJarFrom(headers: IncomingHttpHeaders): CookieJar {
+  const jar: CookieJar = {};
+  const setCookies = headers["set-cookie"] ?? [];
+  for (const line of Array.isArray(setCookies) ? setCookies : [setCookies]) {
+    const pair = line.split(";", 1)[0] ?? "";
+    const separator = pair.indexOf("=");
+    if (separator >= 0) jar[pair.slice(0, separator)] = pair.slice(separator + 1);
+  }
+  return jar;
+}
+
+function httpJson(path: string, body?: unknown, cookies: CookieJar = {}, includeCsrf = true, extraHeaders: Record<string, string> = {}, method?: string): Promise<HttpResult> {
+  return new Promise((resolveResponse, reject) => {
+    const cookieHeader = Object.entries(cookies).map(([key, value]) => `${key}=${value}`).join("; ");
+    const headers: Record<string, string> = { host: primaryHost, origin: `https://${primaryHost}`, "user-agent": "ID-003 integration browser", accept: "application/json" };
+    Object.assign(headers, extraHeaders);
+    if (body !== undefined) headers["content-type"] = "application/json";
+    if (cookieHeader) headers.cookie = cookieHeader;
+    if (includeCsrf && cookies.soho_csrf) headers["x-csrf-token"] = cookies.soho_csrf;
+    const request = httpRequest({ hostname: "127.0.0.1", port: apiPort, path, method: method ?? (body === undefined ? "GET" : "POST"), headers }, response => {
+      let responseText = "";
+      response.setEncoding("utf8").on("data", chunk => { responseText += chunk; });
+      response.once("end", () => {
+        let data: any = {};
+        try { data = responseText ? JSON.parse(responseText) : {}; } catch { data = { raw: responseText }; }
+        resolveResponse({ status: response.statusCode ?? 0, data, headers: response.headers, cookies: cookieJarFrom(response.headers) });
+      });
+    });
+    request.once("error", reject);
+    request.setTimeout(5000, () => request.destroy(new Error(`HTTP test request timed out: ${path}`)));
+    if (body === undefined) request.end(); else request.end(JSON.stringify(body));
+  });
+}
+
+function mergeCookies(previous: CookieJar, next: CookieJar): CookieJar {
+  return { ...previous, ...next };
+}
+
+function refreshParts(cookie: string): { sessionId: string; secret: string } {
+  const separator = cookie.indexOf(".");
+  if (separator < 0) throw new Error("Malformed refresh cookie in integration test.");
+  return { sessionId: cookie.slice(0, separator), secret: cookie.slice(separator + 1) };
+}
+
+function digest(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+async function restoreSystemPolicySeeds(): Promise<void> {
+  await pool!.query(`
+    INSERT INTO roles(role_key,display_name,is_system) VALUES
+      ('super_admin','Organisation owner',true),('admin','Administrator',true),('manager','Manager',true),('accountant','Accountant',true),
+      ('sales','Sales',true),('employee','Employee',true),('support_agent','Support agent',true),('viewer','Viewer',true)
+    ON CONFLICT (role_key) WHERE is_system DO NOTHING;
+
+    INSERT INTO role_permissions(role_id,permission_key)
+    SELECT role_row.id, permission_row.permission_key FROM roles role_row CROSS JOIN permissions permission_row
+    WHERE role_row.is_system AND role_row.role_key IN ('super_admin','admin') ON CONFLICT DO NOTHING;
+
+    WITH assignments(role_key,permission_list) AS (VALUES
+      ('manager','home:read,books:read,crm:read,people:read,inventory:read,desk:read,projects:read,cliq:read,mail:read,reports:read,calendar:read,files:read,settings:read,people:approve,people:update,people:payroll-read,people:payroll-create,desk:update,projects:update,crm:update,crm:handoff,crm:convert,inventory:update,inventory:create'),
+      ('accountant','home:read,books:read,inventory:read,reports:read,files:read,books:create,books:update,books:approve,books:export'),
+      ('sales','home:read,crm:read,books:read,projects:read,cliq:read,mail:read,calendar:read,files:read,crm:create,crm:update,crm:handoff,crm:convert'),
+      ('employee','home:read,people:read,projects:read,cliq:read,mail:read,calendar:read,files:read,people:create,projects:update'),
+      ('support_agent','home:read,crm:read,desk:read,cliq:read,mail:read,calendar:read,files:read,desk:create,desk:update'),
+      ('viewer','home:read,books:read,crm:read,people:read,inventory:read,desk:read,projects:read,cliq:read,mail:read,reports:read,calendar:read,files:read,settings:read')
+    )
+    INSERT INTO role_permissions(role_id,permission_key)
+    SELECT role_row.id, permission_row FROM assignments
+    JOIN roles role_row ON role_row.role_key=assignments.role_key AND role_row.is_system
+    CROSS JOIN LATERAL unnest(string_to_array(assignments.permission_list,',')) AS permission_row
+    ON CONFLICT DO NOTHING;
+  `);
+}
+
+async function runBootstrap(): Promise<void> {
+  if (!testDatabaseUrl) throw new Error("TEST_DATABASE_URL is required for auth-session integration tests.");
+  await new Promise<void>((resolveResult, reject) => {
+    const child = spawn(process.execPath, ["--import", "tsx", "src/bootstrap.ts"], {
+      cwd: apiDirectory,
+      env: {
+        ...process.env,
+        MIGRATION_DATABASE_URL: testDatabaseUrl,
+        SOHO_PUBLIC_HOSTNAME: primaryHost,
+        BOOTSTRAP_OWNER_EMAIL: "session-owner@example.test",
+        BOOTSTRAP_OWNER_NAME: "Session Test Owner",
+        BOOTSTRAP_OWNER_PASSWORD: "Valid-Test-Password-42!",
+        BOOTSTRAP_ORGANISATION_NAME: "Session Test Organisation",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "";
+    child.stdout.setEncoding("utf8").on("data", chunk => { output += chunk; });
+    child.stderr.setEncoding("utf8").on("data", chunk => { output += chunk; });
+    child.once("error", reject);
+    child.once("close", code => code === 0 ? resolveResult() : reject(new Error(`Owner bootstrap failed (${code}): ${output}`)));
+  });
+}
+
+async function availablePort(): Promise<number> {
+  return new Promise((resolvePort, reject) => {
+    const listener = createTcpServer();
+    listener.once("error", reject);
+    listener.listen(0, "127.0.0.1", () => {
+      const address = listener.address();
+      if (!address || typeof address === "string") { listener.close(); reject(new Error("Could not allocate the auth test port.")); return; }
+      listener.close(error => error ? reject(error) : resolvePort(address.port));
+    });
+  });
+}
+
+async function startApi(): Promise<void> {
+  if (!appDatabaseUrl) throw new Error("TEST_APP_DATABASE_URL or TEST_DATABASE_URL is required.");
+  apiPort = await availablePort();
+  apiOutput = "";
+  const child = spawn(process.execPath, ["--import", "tsx", "src/server.ts"], {
+    cwd: apiDirectory,
+    env: {
+      ...process.env,
+      DATABASE_URL: appDatabaseUrl,
+      SOHO_PUBLIC_HOSTNAME: primaryHost,
+      NODE_ENV: "production",
+      JWT_SECRET: jwtSecret,
+      SOHO_MFA_ENCRYPTION_KEY: "b".repeat(64),
+      PORT: String(apiPort),
+      APP_ORIGINS: `https://${primaryHost}`,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  child.stdout.setEncoding("utf8").on("data", chunk => { apiOutput += chunk; });
+  child.stderr.setEncoding("utf8").on("data", chunk => { apiOutput += chunk; });
+  apiProcess = child;
+  for (let attempt = 0; attempt < 60; attempt++) {
+    if (child.exitCode !== null) throw new Error(`Test API exited before becoming ready: ${apiOutput}`);
+    try {
+      const response = await httpJson("/api/v1/health");
+      if (response.status === 200) return;
+    } catch { /* API is still starting. */ }
+    await new Promise(resolveDelay => setTimeout(resolveDelay, 100));
+  }
+  await stopApi();
+  throw new Error(`Test API did not become ready: ${apiOutput}`);
+}
+
+async function stopApi(): Promise<void> {
+  if (!apiProcess || apiProcess.exitCode !== null) return;
+  const child = apiProcess;
+  const exited = new Promise<void>(resolveExit => child.once("exit", () => resolveExit()));
+  child.kill("SIGTERM");
+  await Promise.race([exited, new Promise(resolveDelay => setTimeout(resolveDelay, 1500))]);
+  if (child.exitCode === null && child.signalCode === null) {
+    child.kill("SIGKILL");
+    await exited;
+  }
+  apiProcess = undefined;
+}
+
+async function login(): Promise<HttpResult> {
+  return httpJson("/api/v1/auth/login", { email: "session-owner@example.test", password: "Valid-Test-Password-42!" });
+}
+
+function tenantHeaders(session: HttpResult): Record<string, string> {
+  const membership = session.data.memberships[0];
+  return { "x-organisation-id": membership.organisationId, "x-workspace-id": membership.workspaceId };
+}
+
+async function loginWithRequiredMfa(email = "session-owner@example.test", password = "Valid-Test-Password-42!"): Promise<{ session: HttpResult; secret: string }> {
+  const initial = await httpJson("/api/v1/auth/login", { email, password });
+  expect(initial.status, JSON.stringify(initial.data)).toBe(200);
+  const setup = await httpJson("/api/v1/auth/mfa/setup", { currentPassword: password }, initial.cookies);
+  expect(setup.status, JSON.stringify(setup.data)).toBe(200);
+  const secret = setup.data.data.secret as string;
+  const enabled = await httpJson("/api/v1/auth/mfa/enable", { currentPassword: password, secret, code: totpCode(secret) }, initial.cookies);
+  expect(enabled.status, JSON.stringify(enabled.data)).toBe(200);
+  const session = await httpJson("/api/v1/auth/login", { email, password, otp: totpCode(secret) });
+  expect(session.status, JSON.stringify(session.data)).toBe(200);
+  return { session, secret };
+}
+
+async function insertTestMember(email: string, organisationId: string, workspaceId: string, role: RoleKey, branchIds: string[]): Promise<string> {
+  const passwordHash = await hashPassword("Member-Test-Password-42!");
+  const inserted = await pool!.query<{ id: string }>("INSERT INTO users(email,name,password_hash) VALUES($1,$2,$3) RETURNING id", [email, "ID-006 Test Member", passwordHash]);
+  const userId = inserted.rows[0]!.id;
+  await pool!.query("INSERT INTO memberships(user_id,organisation_id,workspace_id,role,branch_ids) VALUES($1,$2,$3,$4,$5::uuid[])", [userId, organisationId, workspaceId, role, branchIds]);
+  return userId;
+}
+
+async function sessionIdFrom(cookies: CookieJar): Promise<string> {
+  return refreshParts(cookies.soho_refresh!).sessionId;
+}
+
+describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery", () => {
+  beforeAll(async () => {
+    lockClient = await pool!.connect();
+    await lockClient.query("SELECT pg_advisory_lock(726002001)");
+    await pool!.query("SELECT 1 FROM auth_session_refresh_tokens LIMIT 1");
+  }, 60000);
+
+  beforeEach(async () => {
+    await stopApi();
+    await pool!.query("TRUNCATE TABLE users, organisations CASCADE");
+    await restoreSystemPolicySeeds();
+    await pool!.query("INSERT INTO install_state (id) VALUES (true) ON CONFLICT (id) DO UPDATE SET owner_user_id=NULL, completed_at=NULL, updated_at=now()");
+    await runBootstrap();
+    await startApi();
+  }, 60000);
+
+  afterEach(async () => { await stopApi(); }, 30000);
+
+  afterAll(async () => {
+    await stopApi();
+    if (lockClient) {
+      await lockClient.query("SELECT pg_advisory_unlock(726002001)");
+      lockClient.release();
+    }
+    await pool?.end();
+  }, 60000);
+
+  it("stores only a refresh hash, rotates short-lived tokens, and revokes on refresh-token replay", async () => {
+    const signedIn = await login();
+    expect(signedIn.status).toBe(200);
+    expect(signedIn.data.accessToken).toBeUndefined();
+    expect(signedIn.data.refreshToken).toBeUndefined();
+    const initialCookies = signedIn.cookies;
+    expect(initialCookies.soho_access).toBeTruthy();
+    expect(initialCookies.soho_refresh).toBeTruthy();
+    expect(initialCookies.soho_csrf).toBeTruthy();
+    const accessCookie = signedIn.headers["set-cookie"]?.join("\n") ?? "";
+    expect(accessCookie).toContain("soho_access=");
+    expect(accessCookie).toContain("HttpOnly");
+    expect(accessCookie).toContain("Secure");
+    expect(accessCookie).toContain("SameSite=Strict");
+    const accessClaims = jwt.decode(initialCookies.soho_access!) as jwt.JwtPayload;
+    expect((accessClaims.exp ?? 0) - (accessClaims.iat ?? 0)).toBeLessThanOrEqual(300);
+    expect((accessClaims.exp ?? 0) - (accessClaims.iat ?? 0)).toBeGreaterThan(290);
+
+    const firstRefresh = refreshParts(initialCookies.soho_refresh!);
+    const initialSession = await pool!.query<{ token_jti: string; expires_at: Date; idle_expires_at: Date; device_label: string }>("SELECT token_jti,expires_at,idle_expires_at,device_label FROM auth_sessions WHERE id=$1", [firstRefresh.sessionId]);
+    expect(initialSession.rows[0]!.device_label).toBe("ID-003 integration browser");
+    const storedHashes = await pool!.query<{ token_hash: string; consumed_at: Date | null }>("SELECT token_hash,consumed_at FROM auth_session_refresh_tokens WHERE session_id=$1", [firstRefresh.sessionId]);
+    expect(storedHashes.rows).toEqual([{ token_hash: digest(firstRefresh.secret), consumed_at: null }]);
+    expect(JSON.stringify(storedHashes.rows)).not.toContain(firstRefresh.secret);
+
+    const me = await httpJson("/api/v1/auth/me", undefined, initialCookies);
+    expect(me.status).toBe(200);
+
+    const refreshed = await httpJson("/api/v1/auth/refresh", {}, initialCookies);
+    expect(refreshed.status, JSON.stringify(refreshed.data)).toBe(200);
+    const currentCookies = mergeCookies(initialCookies, refreshed.cookies);
+    expect(currentCookies.soho_refresh).not.toBe(initialCookies.soho_refresh);
+    expect(currentCookies.soho_access).not.toBe(initialCookies.soho_access);
+    expect(currentCookies.soho_csrf).not.toBe(initialCookies.soho_csrf);
+    const secondRefresh = refreshParts(currentCookies.soho_refresh!);
+    expect(secondRefresh.sessionId).toBe(firstRefresh.sessionId);
+    expect(initialSession.rows[0]!.expires_at.toISOString()).toBe((await pool!.query<{ expires_at: Date }>("SELECT expires_at FROM auth_sessions WHERE id=$1", [firstRefresh.sessionId])).rows[0]!.expires_at.toISOString());
+    const rotatedHashes = await pool!.query<{ token_hash: string; consumed_at: Date | null; replaced_by_hash: string | null }>("SELECT token_hash,consumed_at,replaced_by_hash FROM auth_session_refresh_tokens WHERE session_id=$1 ORDER BY issued_at", [firstRefresh.sessionId]);
+    expect(rotatedHashes.rows).toHaveLength(2);
+    expect(rotatedHashes.rows[0]!.token_hash).toBe(digest(firstRefresh.secret));
+    expect(rotatedHashes.rows[0]!.consumed_at).toBeTruthy();
+    expect(rotatedHashes.rows[0]!.replaced_by_hash).toBe(digest(secondRefresh.secret));
+    expect(rotatedHashes.rows[1]!.token_hash).toBe(digest(secondRefresh.secret));
+    expect(rotatedHashes.rows[1]!.consumed_at).toBeNull();
+
+    const replay = await httpJson("/api/v1/auth/refresh", {}, { ...currentCookies, soho_refresh: initialCookies.soho_refresh! });
+    expect(replay.status).toBe(401);
+    expect(replay.data.error.code).toBe("REFRESH_TOKEN_REUSED");
+    const revokedAccess = await httpJson("/api/v1/auth/me", undefined, currentCookies);
+    expect(revokedAccess.status).toBe(401);
+  }, 30000);
+
+  it("enforces CSRF, lists device sessions, revokes an individual session, and supports logout", async () => {
+    const first = await login();
+    const second = await login();
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    const firstCookies = first.cookies;
+    const secondCookies = second.cookies;
+    const firstSessionId = await sessionIdFrom(firstCookies);
+    const secondSessionId = await sessionIdFrom(secondCookies);
+
+    const sessions = await httpJson("/api/v1/auth/sessions", undefined, firstCookies);
+    expect(sessions.status).toBe(200);
+    expect(sessions.data.data).toHaveLength(2);
+    expect(sessions.data.data.find((session: any) => session.sessionId === firstSessionId)).toMatchObject({ current: true, deviceLabel: "ID-003 integration browser", active: true });
+
+    const missingCsrf = await httpJson("/api/v1/auth/logout", {}, firstCookies, false);
+    expect(missingCsrf.status).toBe(403);
+    expect(missingCsrf.data.error.code).toBe("CSRF_INVALID");
+    expect((await httpJson("/api/v1/auth/me", undefined, firstCookies)).status).toBe(200);
+
+    const revokeOne = await httpJson(`/api/v1/auth/sessions/${secondSessionId}/revoke`, {}, firstCookies);
+    expect(revokeOne.status).toBe(200);
+    expect((await httpJson("/api/v1/auth/me", undefined, secondCookies)).status).toBe(401);
+    expect((await httpJson("/api/v1/auth/me", undefined, firstCookies)).status).toBe(200);
+
+    const logout = await httpJson("/api/v1/auth/logout", {}, firstCookies);
+    expect(logout.status).toBe(200);
+    expect((await httpJson("/api/v1/auth/me", undefined, firstCookies)).status).toBe(401);
+  }, 30000);
+
+  it("stores offline recovery-code hashes and consumes one code once without revealing account existence", async () => {
+    const signedIn = await login();
+    const issued = await httpJson("/api/v1/auth/recovery-codes", { currentPassword: "Valid-Test-Password-42!" }, signedIn.cookies);
+    expect(issued.status, JSON.stringify(issued.data)).toBe(200);
+    const codes = issued.data.data.codes as string[];
+    expect(codes).toHaveLength(10);
+    const firstSessionId = await sessionIdFrom(signedIn.cookies);
+    const stored = await pool!.query<{ code_hash: string; consumed_at: Date | null }>("SELECT code_hash,consumed_at FROM account_recovery_codes WHERE user_id=(SELECT user_id FROM auth_sessions WHERE id=$1) ORDER BY issued_at,id", [firstSessionId]);
+    expect(stored.rows).toHaveLength(10);
+    expect(stored.rows.map(row => row.code_hash)).toContain(digest(codes[0]!));
+    expect(JSON.stringify(stored.rows)).not.toContain(codes[0]!);
+
+    const secondDevice = await login();
+    const newPassword = "New-Password-For-ID004!";
+    const recovered = await httpJson("/api/v1/auth/recovery/complete", { email: "session-owner@example.test", recoveryCode: codes[0], newPassword });
+    expect(recovered.status).toBe(202);
+    expect(recovered.data.message).toContain("If the offline recovery details were valid");
+    expect((await httpJson("/api/v1/auth/me", undefined, signedIn.cookies)).status).toBe(401);
+    expect((await httpJson("/api/v1/auth/me", undefined, secondDevice.cookies)).status).toBe(401);
+    const consumed = await pool!.query<{ consumed_at: Date | null }>("SELECT consumed_at FROM account_recovery_codes WHERE code_hash=$1", [digest(codes[0]!)]);
+    expect(consumed.rows[0]?.consumed_at).toBeTruthy();
+
+    const fakeAccount = await httpJson("/api/v1/auth/recovery/complete", { email: "not-a-user@example.test", recoveryCode: codes[0], newPassword });
+    expect(fakeAccount.status).toBe(recovered.status);
+    expect(fakeAccount.data).toEqual(recovered.data);
+    const replay = await httpJson("/api/v1/auth/recovery/complete", { email: "session-owner@example.test", recoveryCode: codes[0], newPassword: "Replay-Password-For-004!" });
+    expect(replay.status).toBe(recovered.status);
+    expect(replay.data).toEqual(recovered.data);
+    expect((await login()).status).toBe(401);
+    expect((await httpJson("/api/v1/auth/login", { email: "session-owner@example.test", password: newPassword })).status).toBe(200);
+  }, 30000);
+
+  it("rehashes a changed password with Argon2id and revokes every existing session", async () => {
+    const first = await login();
+    const second = await login();
+    const newPassword = "Changed-Password-For-ID004!";
+    const changed = await httpJson("/api/v1/auth/password/change", { currentPassword: "Valid-Test-Password-42!", newPassword }, first.cookies);
+    expect(changed.status, JSON.stringify(changed.data)).toBe(200);
+    expect((await httpJson("/api/v1/auth/me", undefined, first.cookies)).status).toBe(401);
+    expect((await httpJson("/api/v1/auth/me", undefined, second.cookies)).status).toBe(401);
+    const stored = await pool!.query<{ password_hash: string }>("SELECT password_hash FROM users WHERE email='session-owner@example.test'");
+    expect(stored.rows[0]?.password_hash.startsWith("$argon2id$")).toBe(true);
+    expect((await login()).status).toBe(401);
+    expect((await httpJson("/api/v1/auth/login", { email: "session-owner@example.test", password: newPassword })).status).toBe(200);
+  }, 30000);
+
+  it("revokes all devices and rejects idle- or absolute-expired sessions", async () => {
+    const first = await login();
+    const second = await login();
+    const firstCookies = first.cookies;
+    const secondCookies = second.cookies;
+    const firstSessionId = await sessionIdFrom(firstCookies);
+
+    const revokeAll = await httpJson("/api/v1/auth/sessions/revoke-all", {}, firstCookies);
+    expect(revokeAll.status).toBe(200);
+    expect(revokeAll.data.revoked).toBe(2);
+    expect((await httpJson("/api/v1/auth/me", undefined, firstCookies)).status).toBe(401);
+    expect((await httpJson("/api/v1/auth/me", undefined, secondCookies)).status).toBe(401);
+
+    const idle = await login();
+    const idleSessionId = await sessionIdFrom(idle.cookies);
+    await pool!.query("UPDATE auth_sessions SET idle_expires_at=now()-interval '1 minute' WHERE id=$1", [idleSessionId]);
+    expect((await httpJson("/api/v1/auth/me", undefined, idle.cookies)).status).toBe(401);
+    expect((await httpJson("/api/v1/auth/refresh", {}, idle.cookies)).status).toBe(401);
+
+    const absolute = await login();
+    const absoluteSessionId = await sessionIdFrom(absolute.cookies);
+    await pool!.query("UPDATE auth_sessions SET expires_at=now()-interval '1 minute',idle_expires_at=now()-interval '1 minute' WHERE id=$1", [absoluteSessionId]);
+    expect((await httpJson("/api/v1/auth/me", undefined, absolute.cookies)).status).toBe(401);
+    expect((await httpJson("/api/v1/auth/refresh", {}, absolute.cookies)).status).toBe(401);
+    const stale = await pool!.query<{ revoked_at: Date | null }>("SELECT revoked_at FROM auth_sessions WHERE id=$1", [firstSessionId]);
+    expect(stale.rows[0]!.revoked_at).toBeTruthy();
+  }, 30000);
+
+  it("encrypts TOTP secrets, enforces privileged MFA, accepts single-use recovery and requires reauthentication to disable", async () => {
+    const initial = await login();
+    expect(initial.status).toBe(200);
+    expect(initial.data.mfaEnabled).toBe(false);
+    expect(initial.data.mfaRequired).toBe(true);
+    const membership = initial.data.memberships[0];
+    const blocked = await httpJson("/api/v1/admin/deployment-domains", undefined, initial.cookies, true, { "x-organisation-id": membership.organisationId, "x-workspace-id": membership.workspaceId });
+    expect(blocked.status).toBe(403);
+    expect(blocked.data.error.code).toBe("MFA_ENROLLMENT_REQUIRED");
+
+    const setup = await httpJson("/api/v1/auth/mfa/setup", { currentPassword: "Valid-Test-Password-42!" }, initial.cookies);
+    expect(setup.status, JSON.stringify(setup.data)).toBe(200);
+    const secret = setup.data.data.secret as string;
+    const enabled = await httpJson("/api/v1/auth/mfa/enable", { currentPassword: "Valid-Test-Password-42!", secret, code: totpCode(secret) }, initial.cookies);
+    expect(enabled.status, JSON.stringify(enabled.data)).toBe(200);
+    expect(enabled.data.codes).toHaveLength(10);
+    const storedSecret = await pool!.query<{ mfa_enabled: boolean; mfa_secret: string | null; mfa_secret_ciphertext: string | null; recovery_code_hashes: string[] }>("SELECT mfa_enabled,mfa_secret,mfa_secret_ciphertext,recovery_code_hashes FROM users WHERE email='session-owner@example.test'");
+    expect(storedSecret.rows[0]?.mfa_enabled).toBe(true);
+    expect(storedSecret.rows[0]?.mfa_secret).toBeNull();
+    expect(storedSecret.rows[0]?.mfa_secret_ciphertext).toMatch(/^v1\./);
+    expect(storedSecret.rows[0]?.mfa_secret_ciphertext).not.toContain(secret);
+    expect(storedSecret.rows[0]?.recovery_code_hashes).toHaveLength(10);
+    expect((await httpJson("/api/v1/auth/me", undefined, initial.cookies)).status).toBe(401);
+
+    const missingFactor = await httpJson("/api/v1/auth/login", { email: "session-owner@example.test", password: "Valid-Test-Password-42!" });
+    expect(missingFactor.status).toBe(401);
+    expect(missingFactor.data.error.code).toBe("MFA_REQUIRED");
+    const totpLogin = await httpJson("/api/v1/auth/login", { email: "session-owner@example.test", password: "Valid-Test-Password-42!", otp: totpCode(secret) });
+    expect(totpLogin.status, JSON.stringify(totpLogin.data)).toBe(200);
+    expect(totpLogin.data.mfaEnabled).toBe(true);
+    const enabledProfile = await httpJson("/api/v1/auth/me", undefined, totpLogin.cookies);
+    expect(enabledProfile.data).toMatchObject({ mfaEnabled: true, mfaRequired: true });
+    const allowed = await httpJson("/api/v1/admin/deployment-domains", undefined, totpLogin.cookies, true, { "x-organisation-id": membership.organisationId, "x-workspace-id": membership.workspaceId });
+    expect(allowed.status, JSON.stringify(allowed.data)).toBe(200);
+    const recoveryCode = enabled.data.codes[0] as string;
+    const recoveryLogin = await httpJson("/api/v1/auth/login", { email: "session-owner@example.test", password: "Valid-Test-Password-42!", recoveryCode });
+    expect(recoveryLogin.status, JSON.stringify(recoveryLogin.data)).toBe(200);
+    const replay = await httpJson("/api/v1/auth/login", { email: "session-owner@example.test", password: "Valid-Test-Password-42!", recoveryCode });
+    expect(replay.status).toBe(401);
+    expect(replay.data.error.code).toBe("MFA_REQUIRED");
+    const recoveryHash = digest(recoveryCode);
+    const hashesAfterUse = await pool!.query<{ recovery_code_hashes: string[] }>("SELECT recovery_code_hashes FROM users WHERE email='session-owner@example.test'");
+    expect(hashesAfterUse.rows[0]?.recovery_code_hashes).not.toContain(recoveryHash);
+
+    const deniedDisable = await httpJson("/api/v1/auth/mfa/disable", { currentPassword: "Wrong-Password-For-Test!", otp: totpCode(secret) }, totpLogin.cookies);
+    expect(deniedDisable.status).toBe(401);
+    expect(deniedDisable.data.error.code).toBe("REAUTHENTICATION_FAILED");
+    const disabled = await httpJson("/api/v1/auth/mfa/disable", { currentPassword: "Valid-Test-Password-42!", recoveryCode: enabled.data.codes[1] }, recoveryLogin.cookies);
+    expect(disabled.status, JSON.stringify(disabled.data)).toBe(200);
+    const afterDisable = await pool!.query<{ mfa_enabled: boolean; mfa_secret_ciphertext: string | null; recovery_code_hashes: string[] }>("SELECT mfa_enabled,mfa_secret_ciphertext,recovery_code_hashes FROM users WHERE email='session-owner@example.test'");
+    expect(afterDisable.rows[0]).toMatchObject({ mfa_enabled: false, mfa_secret_ciphertext: null, recovery_code_hashes: [] });
+    const audit = await pool!.query<{ event_type: string }>("SELECT event_type FROM auth_security_events WHERE user_id=(SELECT id FROM users WHERE email='session-owner@example.test') AND event_type IN ('mfa_enabled','mfa_disabled','mfa_recovery_code_used') ORDER BY occurred_at");
+    expect(audit.rows.map(row => row.event_type)).toEqual(["mfa_enabled", "mfa_recovery_code_used", "mfa_recovery_code_used", "mfa_disabled"]);
+  }, 30000);
+
+  it("upgrades a legacy plaintext TOTP secret only after a correct TOTP login", async () => {
+    const secret = generateTotpSecret();
+    await pool!.query("UPDATE users SET mfa_enabled=true,mfa_secret=$1,mfa_secret_ciphertext=NULL WHERE email='session-owner@example.test'", [secret]);
+    const signedIn = await httpJson("/api/v1/auth/login", { email: "session-owner@example.test", password: "Valid-Test-Password-42!", otp: totpCode(secret) });
+    expect(signedIn.status, JSON.stringify(signedIn.data)).toBe(200);
+    expect(signedIn.data.mfaEnabled).toBe(true);
+    const stored = await pool!.query<{ mfa_secret: string | null; mfa_secret_ciphertext: string | null }>("SELECT mfa_secret,mfa_secret_ciphertext FROM users WHERE email='session-owner@example.test'");
+    expect(stored.rows[0]?.mfa_secret).toBeNull();
+    expect(stored.rows[0]?.mfa_secret_ciphertext).toMatch(/^v1\./);
+    expect(stored.rows[0]?.mfa_secret_ciphertext).not.toContain(secret);
+  }, 30000);
+
+  it("supports audited operator-assisted MFA reset for the all-codes-lost runbook", async () => {
+    const signedIn = await login();
+    const setup = await httpJson("/api/v1/auth/mfa/setup", { currentPassword: "Valid-Test-Password-42!" }, signedIn.cookies);
+    const secret = setup.data.data.secret as string;
+    const enabled = await httpJson("/api/v1/auth/mfa/enable", { currentPassword: "Valid-Test-Password-42!", secret, code: totpCode(secret) }, signedIn.cookies);
+    expect(enabled.status).toBe(200);
+    const reset = await pool!.query<{ soho_admin_reset_mfa: boolean }>("SELECT public.soho_admin_reset_mfa($1,$2,$3)", ["session-owner@example.test", "Integration Operator", "Lost authenticator and all recovery codes; verified for test"]);
+    expect(reset.rows[0]?.soho_admin_reset_mfa).toBe(true);
+    const event = await pool!.query<{ event_type: string; operator_label: string; details: string; occurred_at: Date }>("SELECT event_type,operator_label,details,occurred_at FROM auth_security_events WHERE user_id=(SELECT id FROM users WHERE email='session-owner@example.test') AND event_type='mfa_admin_reset'");
+    expect(event.rows[0]).toMatchObject({ event_type: "mfa_admin_reset", operator_label: "Integration Operator", details: "Lost authenticator and all recovery codes; verified for test" });
+    expect(event.rows[0]?.occurred_at).toBeTruthy();
+  }, 30000);
+
+  it("rate-limits repeated account login verification attempts", async () => {
+    const statuses: number[] = [];
+    for (let i = 0; i < 6; i++) statuses.push((await httpJson("/api/v1/auth/login", { email: "session-owner@example.test", password: "incorrect-password" })).status);
+    expect(statuses.slice(0, 5)).toEqual([401, 401, 401, 401, 401]);
+    expect(statuses[5]).toBe(429);
+  }, 30000);
+
+  it("lists scoped member details and sessions, rotates and revokes one-use invitations, and audits every action", async () => {
+    const { session, secret } = await loginWithRequiredMfa();
+    const headers = tenantHeaders(session);
+    const list = await httpJson("/api/v1/admin/members?q=Session%20Test", undefined, session.cookies, true, headers);
+    expect(list.status, JSON.stringify(list.data)).toBe(200);
+    const owner = list.data.data.find((member: any) => member.userId === session.data.user.id);
+    expect(owner).toMatchObject({ role: "super_admin", active: true });
+    expect(owner.lastLogin).toBeTruthy();
+    expect(owner.activeSessions).toBeGreaterThanOrEqual(1);
+
+    const detail = await httpJson(`/api/v1/admin/members/${session.data.user.id}`, undefined, session.cookies, true, headers);
+    expect(detail.status, JSON.stringify(detail.data)).toBe(200);
+    expect(detail.data.data).toMatchObject({ isOwner: true, email: "session-owner@example.test" });
+    expect(detail.data.data.sessions.some((item: any) => item.active)).toBe(true);
+
+    const workspace = session.data.memberships[0];
+    const branchRows = await pool!.query<{ id: string }>("SELECT id FROM branches WHERE organisation_id=$1 AND workspace_id=$2 AND active", [workspace.organisationId, workspace.workspaceId]);
+    const branchIds = branchRows.rows.map(row => row.id);
+    const reauth = { currentPassword: "Valid-Test-Password-42!", otp: totpCode(secret) };
+    const invite = await httpJson("/api/v1/invitations", { ...reauth, email: "invitee@example.test", role: "employee", branchIds, expiresInHours: 24 }, session.cookies, true, headers);
+    expect(invite.status, JSON.stringify(invite.data)).toBe(201);
+    expect(invite.data.warning).toContain("no email is sent");
+    expect(invite.headers["cache-control"]).toBe("no-store, private");
+    const inviteId = invite.data.data.id as string;
+    const oldToken = invite.data.data.token as string;
+    const tokenBytes = Buffer.from(oldToken, "base64url");
+    expect(tokenBytes).toHaveLength(32);
+    expect(tokenBytes.toString("base64url")).toBe(oldToken);
+    expect(invite.data.data.claimPath).toBe("/invite/claim");
+    expect(invite.data.data.shortUrl).toBe(`https://${primaryHost}/invite/claim#token=${oldToken}`);
+    const issuedUrl = new URL(invite.data.data.shortUrl);
+    expect(issuedUrl.hostname).toBe(primaryHost);
+    expect(issuedUrl.hash).toBe(`#token=${oldToken}`);
+    let stored = await pool!.query<{ organisation_id: string; workspace_id: string; inviter_user_id: string; email: string; token_digest: string; role: string; branch_ids: string[]; expires_at: Date; uses: number; max_uses: number; revoked_at: Date | null }>("SELECT organisation_id,workspace_id,inviter_user_id,email,token_digest,role,branch_ids,expires_at,uses,max_uses,revoked_at FROM invitations WHERE id=$1", [inviteId]);
+    expect(stored.rows[0]).toMatchObject({ token_digest: digest(oldToken), uses: 0, max_uses: 1 });
+    expect(stored.rows[0]).toMatchObject({ organisation_id: workspace.organisationId, workspace_id: workspace.workspaceId, inviter_user_id: session.data.user.id, email: "invitee@example.test", role: "employee", branch_ids: branchIds });
+    expect(new Date(stored.rows[0]!.expires_at).getTime()).toBeGreaterThan(Date.now() + 23 * 60 * 60 * 1000);
+    expect(stored.rows[0]!.token_digest).not.toContain(oldToken);
+
+    const resent = await httpJson(`/api/v1/admin/invitations/${inviteId}/resend`, { ...reauth, expiresInHours: 48 }, session.cookies, true, headers);
+    expect(resent.status, JSON.stringify(resent.data)).toBe(200);
+    expect(resent.headers["cache-control"]).toBe("no-store, private");
+    const newToken = resent.data.data.token as string;
+    expect(newToken).not.toBe(oldToken);
+    expect(resent.data.data.shortUrl).toBe(`https://${primaryHost}/invite/claim#token=${newToken}`);
+    stored = await pool!.query("SELECT token_digest,uses,max_uses FROM invitations WHERE id=$1", [inviteId]);
+    expect(stored.rows[0]!.token_digest).toBe(digest(newToken));
+    const staleClaim = await httpJson("/api/v1/invitations/claim", { token: oldToken, email: "invitee@example.test", name: "Invitee", password: "Invitee-Test-Password-42!" }, {}, true, headers);
+    expect(staleClaim.status).not.toBe(201);
+
+    const revoke = await httpJson(`/api/v1/invitations/${inviteId}/revoke`, reauth, session.cookies, true, headers);
+    expect(revoke.status, JSON.stringify(revoke.data)).toBe(200);
+    const revokedClaim = await httpJson("/api/v1/invitations/claim", { token: newToken, email: "invitee@example.test", name: "Invitee", password: "Invitee-Test-Password-42!" });
+    expect(revokedClaim.status).toBe(409);
+    stored = await pool!.query("SELECT token_digest,uses,max_uses,revoked_at FROM invitations WHERE id=$1", [inviteId]);
+    expect(stored.rows[0]!.revoked_at).toBeTruthy();
+    const events = await pool!.query<{ action: string }>("SELECT action FROM audit_events WHERE record_id=$1 ORDER BY occurred_at", [inviteId]);
+    expect(events.rows.map(row => row.action)).toEqual(["invited", "resent", "revoked"]);
+  }, 60000);
+
+  it("atomically claims a scoped invitation once and rejects wrong host, email, role tampering, and replay", async () => {
+    const { session, secret } = await loginWithRequiredMfa();
+    const headers = tenantHeaders(session);
+    const workspace = session.data.memberships[0];
+    const branchId = (await pool!.query<{ id: string }>("SELECT id FROM branches WHERE organisation_id=$1 AND workspace_id=$2 AND active LIMIT 1", [workspace.organisationId, workspace.workspaceId])).rows[0]!.id;
+    const otherBranch = await pool!.query<{ id: string }>("INSERT INTO branches(organisation_id,workspace_id,name,state_code) VALUES($1,$2,'Out-of-scope claim branch','KA') RETURNING id", [workspace.organisationId, workspace.workspaceId]);
+    const email = "atomic-claim@example.test";
+    const invitation = await httpJson("/api/v1/invitations", {
+      currentPassword: "Valid-Test-Password-42!", otp: totpCode(secret), email, role: "employee", branchIds: [branchId], expiresInHours: 24,
+    }, session.cookies, true, headers);
+    expect(invitation.status, JSON.stringify(invitation.data)).toBe(201);
+    const invitationId = invitation.data.data.id as string;
+    const token = invitation.data.data.token as string;
+    const registration = { token, email, name: "Atomic Claim Member", password: "Atomic-Claim-Password-42!" };
+
+    const wrongEmail = await httpJson("/api/v1/invitations/claim", { ...registration, email: "not-invited@example.test" });
+    expect(wrongEmail.status, JSON.stringify(wrongEmail.data)).toBe(409);
+    expect(wrongEmail.headers["cache-control"]).toBe("no-store, private");
+    const roleTamper = await httpJson("/api/v1/invitations/claim", { ...registration, role: "admin" });
+    expect(roleTamper.status).toBe(400);
+    const wrongHost = await httpJson("/api/v1/invitations/claim", registration, {}, true, { host: "unverified.example.test" });
+    expect(wrongHost.status).not.toBe(201);
+    const untouched = await pool!.query<{ uses: number }>("SELECT uses FROM invitations WHERE id=$1", [invitationId]);
+    expect(untouched.rows[0]!.uses).toBe(0);
+
+    const concurrent = await Promise.all([
+      httpJson("/api/v1/invitations/claim", registration),
+      httpJson("/api/v1/invitations/claim", registration),
+    ]);
+    expect(concurrent.filter(result => result.status === 201)).toHaveLength(1);
+    expect(concurrent.filter(result => result.status === 409)).toHaveLength(1);
+    expect(concurrent.find(result => result.status === 201)!.headers["cache-control"]).toBe("no-store, private");
+    const replay = await httpJson("/api/v1/invitations/claim", registration);
+    expect(replay.status).toBe(409);
+
+    const created = await pool!.query<{ id: string; password_hash: string }>("SELECT id,password_hash FROM users WHERE email=$1", [email]);
+    expect(created.rowCount).toBe(1);
+    expect(created.rows[0]!.password_hash).not.toBe(registration.password);
+    const membership = await pool!.query<{ role: string; branch_ids: string[] }>("SELECT role,branch_ids FROM memberships WHERE user_id=$1 AND organisation_id=$2 AND workspace_id=$3", [created.rows[0]!.id, workspace.organisationId, workspace.workspaceId]);
+    expect(membership.rows).toEqual([{ role: "employee", branch_ids: [branchId] }]);
+    const stored = await pool!.query<{ uses: number; max_uses: number }>("SELECT uses,max_uses FROM invitations WHERE id=$1", [invitationId]);
+    expect(stored.rows[0]).toEqual({ uses: 1, max_uses: 1 });
+    const events = await pool!.query<{ action: string }>("SELECT action FROM audit_events WHERE record_id=$1 ORDER BY occurred_at", [invitationId]);
+    expect(events.rows.map(row => row.action)).toEqual(["invited", "claimed"]);
+    const signedIn = await httpJson("/api/v1/auth/login", { email, password: registration.password });
+    expect(signedIn.status, JSON.stringify(signedIn.data)).toBe(200);
+    expect(signedIn.data.memberships).toContainEqual(expect.objectContaining({ organisationId: workspace.organisationId, workspaceId: workspace.workspaceId, role: "employee", branchIds: [branchId] }));
+    const deniedBranch = await httpJson("/api/v1/modules", undefined, signedIn.cookies, true, { ...tenantHeaders(signedIn), "x-branch-id": otherBranch.rows[0]!.id });
+    expect(deniedBranch.status).toBe(403);
+
+    const reauth = { currentPassword: "Valid-Test-Password-42!", otp: totpCode(secret) };
+    const expiredInvite = await httpJson("/api/v1/invitations", { ...reauth, email: "expired-claim@example.test", role: "employee", branchIds: [branchId], expiresInHours: 1 }, session.cookies, true, headers);
+    expect(expiredInvite.status, JSON.stringify(expiredInvite.data)).toBe(201);
+    await pool!.query("UPDATE invitations SET expires_at=now()-interval '1 minute' WHERE id=$1", [expiredInvite.data.data.id]);
+    const expiredClaim = await httpJson("/api/v1/invitations/claim", { token: expiredInvite.data.data.token, email: "expired-claim@example.test", name: "Expired Member", password: "Expired-Claim-Password-42!" });
+    expect(expiredClaim.status).toBe(409);
+    const expiredUseCount = await pool!.query<{ uses: number }>("SELECT uses FROM invitations WHERE id=$1", [expiredInvite.data.data.id]);
+    expect(expiredUseCount.rows[0]!.uses).toBe(0);
+  }, 90000);
+
+  it("links an existing invited account only with its active session and never replaces its password", async () => {
+    const { session, secret } = await loginWithRequiredMfa();
+    const headers = tenantHeaders(session);
+    const workspace = session.data.memberships[0];
+    const email = "existing-invitee@example.test";
+    const existingPassword = "Existing-Account-Password-42!";
+    const passwordHash = await hashPassword(existingPassword);
+    const existingUser = await pool!.query<{ id: string }>("INSERT INTO users(email,name,password_hash) VALUES($1,$2,$3) RETURNING id", [email, "Existing Account", passwordHash]);
+    const otherWorkspace = await pool!.query<{ id: string }>("INSERT INTO workspaces(organisation_id,name,slug) VALUES($1,$2,$3) RETURNING id", [workspace.organisationId, "Existing account workspace", `existing-account-${existingUser.rows[0]!.id.slice(0, 8)}`]);
+    await pool!.query("INSERT INTO memberships(user_id,organisation_id,workspace_id,role,branch_ids) VALUES($1,$2,$3,'employee',ARRAY[]::uuid[])", [existingUser.rows[0]!.id, workspace.organisationId, otherWorkspace.rows[0]!.id]);
+    const invitation = await httpJson("/api/v1/invitations", {
+      currentPassword: "Valid-Test-Password-42!", otp: totpCode(secret), email, role: "viewer", branchIds: [], expiresInHours: 24,
+    }, session.cookies, true, headers);
+    expect(invitation.status, JSON.stringify(invitation.data)).toBe(201);
+    const token = invitation.data.data.token as string;
+
+    const anonymous = await httpJson("/api/v1/invitations/claim", { token, email, name: "Attacker", password: "Replacement-Password-43!" });
+    expect(anonymous.status).toBe(409);
+    const unchanged = await pool!.query<{ password_hash: string }>("SELECT password_hash FROM users WHERE email=$1", [email]);
+    expect(unchanged.rows[0]!.password_hash).toBe(passwordHash);
+
+    const signedIn = await httpJson("/api/v1/auth/login", { email, password: existingPassword });
+    expect(signedIn.status, JSON.stringify(signedIn.data)).toBe(200);
+    const linked = await httpJson("/api/v1/invitations/claim", { token, email }, signedIn.cookies);
+    expect(linked.status, JSON.stringify(linked.data)).toBe(201);
+    expect(linked.data.data.role).toBe("viewer");
+    const linkedMembership = await pool!.query<{ role: string }>("SELECT role FROM memberships WHERE user_id=$1 AND organisation_id=$2 AND workspace_id=$3", [signedIn.data.user.id, workspace.organisationId, workspace.workspaceId]);
+    expect(linkedMembership.rows).toEqual([{ role: "viewer" }]);
+    const finalHash = await pool!.query<{ password_hash: string }>("SELECT password_hash FROM users WHERE email=$1", [email]);
+    expect(finalHash.rows[0]!.password_hash).toBe(passwordHash);
+  }, 90000);
+
+  it("enforces owner workspace/branch assignment and prevents branch-limited admins from escalating roles or scope", async () => {
+    const { session: ownerSession, secret: ownerSecret } = await loginWithRequiredMfa();
+    const ownerHeaders = tenantHeaders(ownerSession);
+    const membership = ownerSession.data.memberships[0];
+    const firstBranch = (await pool!.query<{ id: string }>("SELECT id FROM branches WHERE organisation_id=$1 AND workspace_id=$2 LIMIT 1", [membership.organisationId, membership.workspaceId])).rows[0]!.id;
+    const secondBranch = (await pool!.query<{ id: string }>("INSERT INTO branches(organisation_id,workspace_id,name,state_code) VALUES($1,$2,'Restricted test branch','KA') RETURNING id", [membership.organisationId, membership.workspaceId])).rows[0]!.id;
+    const targetId = await insertTestMember("target-member@example.test", membership.organisationId, membership.workspaceId, "employee", [firstBranch]);
+
+    const ownerUpdate = await httpJson(`/api/v1/admin/members/${targetId}`, { currentPassword: "Valid-Test-Password-42!", otp: totpCode(ownerSecret), role: "manager", branchIds: [] }, ownerSession.cookies, true, ownerHeaders, "PATCH");
+    expect(ownerUpdate.status, JSON.stringify(ownerUpdate.data)).toBe(200);
+    expect(ownerUpdate.data.data.branchIds).toEqual([]);
+
+    const newWorkspace = (await pool!.query<{ id: string }>("INSERT INTO workspaces(organisation_id,name,slug) VALUES($1,'Secondary test workspace','secondary-test') RETURNING id", [membership.organisationId])).rows[0]!.id;
+    const newWorkspaceBranch = (await pool!.query<{ id: string }>("INSERT INTO branches(organisation_id,workspace_id,name,state_code) VALUES($1,$2,'Secondary branch','TN') RETURNING id", [membership.organisationId, newWorkspace])).rows[0]!.id;
+    const assigned = await httpJson(`/api/v1/admin/members/${targetId}/workspaces`, { currentPassword: "Valid-Test-Password-42!", otp: totpCode(ownerSecret), workspaceId: newWorkspace, role: "sales", branchIds: [newWorkspaceBranch] }, ownerSession.cookies, true, ownerHeaders);
+    expect(assigned.status, JSON.stringify(assigned.data)).toBe(201);
+    const invalidBranch = await httpJson(`/api/v1/admin/members/${targetId}`, { currentPassword: "Valid-Test-Password-42!", otp: totpCode(ownerSecret), role: "manager", branchIds: [newWorkspaceBranch] }, ownerSession.cookies, true, ownerHeaders, "PATCH");
+    expect(invalidBranch.status).toBe(403);
+
+    const adminId = await insertTestMember("limited-admin@example.test", membership.organisationId, membership.workspaceId, "admin", [firstBranch]);
+    const { session: adminSession, secret: adminSecret } = await loginWithRequiredMfa("limited-admin@example.test", "Member-Test-Password-42!");
+    const adminHeaders = tenantHeaders(adminSession);
+    expect(adminSession.data.user.id).toBe(adminId);
+    const adminList = await httpJson("/api/v1/admin/members", undefined, adminSession.cookies, true, adminHeaders);
+    expect(adminList.status, JSON.stringify(adminList.data)).toBe(200);
+    const inviteAdmin = await httpJson("/api/v1/invitations", { currentPassword: "Member-Test-Password-42!", otp: totpCode(adminSecret), email: "escalation@example.test", role: "admin", branchIds: [firstBranch] }, adminSession.cookies, true, adminHeaders);
+    expect(inviteAdmin.status).toBe(403);
+    const promoteAdmin = await httpJson(`/api/v1/admin/members/${targetId}`, { currentPassword: "Member-Test-Password-42!", otp: totpCode(adminSecret), role: "admin", branchIds: [firstBranch] }, adminSession.cookies, true, adminHeaders, "PATCH");
+    expect(promoteAdmin.status).toBe(403);
+    const widenBranches = await httpJson(`/api/v1/admin/members/${targetId}`, { currentPassword: "Member-Test-Password-42!", otp: totpCode(adminSecret), role: "manager", branchIds: [secondBranch] }, adminSession.cookies, true, adminHeaders, "PATCH");
+    expect(widenBranches.status).toBe(403);
+
+    const crossTenant = await httpJson("/api/v1/admin/members", undefined, ownerSession.cookies, true, { "x-organisation-id": "ffffffff-ffff-4fff-8fff-ffffffffffff", "x-workspace-id": membership.workspaceId });
+    expect(crossTenant.status).toBe(403);
+    const targetMemberships = await pool!.query<{ role: string; branch_ids: string[] }>("SELECT role,branch_ids FROM memberships WHERE user_id=$1 AND workspace_id=$2", [targetId, membership.workspaceId]);
+    expect(targetMemberships.rows[0]).toMatchObject({ role: "manager", branch_ids: [] });
+    const assignedMembership = await pool!.query("SELECT 1 FROM memberships WHERE user_id=$1 AND workspace_id=$2", [targetId, newWorkspace]);
+    expect(assignedMembership.rowCount).toBe(1);
+  }, 90000);
+
+  it("matches the seeded role/action/resource matrix and applies effective user grants across API, search, and file routes", async () => {
+    const { session: ownerSession } = await loginWithRequiredMfa();
+    const ownerId = ownerSession.data.user.id as string;
+    const tenant = ownerSession.data.memberships[0];
+    const modules = ["home", "books", "crm", "people", "inventory", "desk", "projects", "cliq", "mail", "reports", "calendar", "files", "settings"];
+    const actions = ["read", "create", "update", "delete", "approve", "export"];
+    const specialPermissions = ["people:payroll-read", "people:payroll-create", "crm:handoff", "crm:convert", "settings:manage-members", "settings:manage-domains", "settings:manage-organisation", "settings:manage-permissions"];
+    const catalogue = [...modules.flatMap(resource => actions.map(action => `${resource}:${action}`)), ...specialPermissions].sort();
+    const roleUsers = new Map<RoleKey, string>([["super_admin", ownerId]]);
+    for (const role of Object.keys(ROLE_PERMISSIONS) as RoleKey[]) {
+      if (role !== "super_admin") roleUsers.set(role, await insertTestMember(`policy-role-${role}@example.test`, tenant.organisationId, tenant.workspaceId, role, []));
+    }
+    for (const role of Object.keys(ROLE_PERMISSIONS) as RoleKey[]) {
+      const expected = ROLE_PERMISSIONS[role].includes("*") ? catalogue : [...new Set(ROLE_PERMISSIONS[role])].sort();
+      const actual = (await pool!.query<{ permissions: string[] }>("SELECT public.soho_effective_permissions($1,$2,$3,NULL) AS permissions", [tenant.organisationId, tenant.workspaceId, roleUsers.get(role)])).rows[0]!.permissions;
+      expect(actual, `database role ${role}`).toEqual(expected);
+    }
+    const memberId = roleUsers.get("employee")!;
+    const branchId = (await pool!.query<{ id: string }>("SELECT id FROM branches WHERE organisation_id=$1 AND workspace_id=$2 LIMIT 1", [tenant.organisationId, tenant.workspaceId])).rows[0]!.id;
+    await pool!.query("INSERT INTO user_permission_grants(user_id,organisation_id,workspace_id,permission_key,effect,branch_ids,granted_by) VALUES($1,$2,$3,'books:read','allow',ARRAY[]::uuid[],$4),($1,$2,$3,'projects:read','deny',ARRAY[]::uuid[],$4),($1,$2,$3,'files:read','deny',ARRAY[]::uuid[],$4),($1,$2,$3,'books:export','allow',ARRAY[$5]::uuid[],$4)", [memberId, tenant.organisationId, tenant.workspaceId, ownerId, branchId]);
+
+    const effective = async (branch: string | null = null) => (await pool!.query<{ permissions: string[] }>("SELECT public.soho_effective_permissions($1,$2,$3,$4) AS permissions", [tenant.organisationId, tenant.workspaceId, memberId, branch])).rows[0]!.permissions;
+    const permissions = await effective();
+    expect(permissions).toContain("books:read");
+    expect(permissions).not.toContain("projects:read");
+    expect(permissions).not.toContain("files:read");
+    expect(permissions).not.toContain("books:export");
+    expect(await effective(branchId)).toContain("books:export");
+
+    const employeeSession = await httpJson("/api/v1/auth/login", { email: "policy-role-employee@example.test", password: "Member-Test-Password-42!" });
+    expect(employeeSession.status, JSON.stringify(employeeSession.data)).toBe(200);
+    const headers = tenantHeaders(employeeSession);
+    const modulesResponse = await httpJson("/api/v1/modules", undefined, employeeSession.cookies, true, headers);
+    expect(modulesResponse.status).toBe(200);
+    expect(modulesResponse.data.data).toContain("books");
+    expect(modulesResponse.data.data).not.toContain("projects");
+    expect(modulesResponse.data.data).not.toContain("files");
+
+    await pool!.query("INSERT INTO business_records(organisation_id,workspace_id,module,entity,record_key,data,created_by,updated_by) VALUES($1,$2,'books','invoice','policy-search-fixture',$3::jsonb,$4,$4)", [tenant.organisationId, tenant.workspaceId, JSON.stringify({ description: "PermissionPolicyNeedle" }), memberId]);
+    const search = await httpJson("/api/v1/search?q=PermissionPolicyNeedle", undefined, employeeSession.cookies, true, headers);
+    expect(search.status, JSON.stringify(search.data)).toBe(200);
+    expect(search.data.data.map((row: { module: string; entity: string }) => `${row.module}:${row.entity}`)).toEqual(["books:invoice"]);
+
+    const file = await httpJson("/api/v1/files/00000000-0000-4000-8000-000000000000/1", undefined, employeeSession.cookies, true, headers);
+    expect(file.status).toBe(403);
+    expect(file.data.error.code).toBe("FORBIDDEN_PERMISSION");
+  }, 90000);
+
+  it("transfers ownership only for the current owner, revokes both sessions, and records the transfer", async () => {
+    const { session, secret } = await loginWithRequiredMfa();
+    const ownerId = session.data.user.id as string;
+    const membership = session.data.memberships[0];
+    const targetId = await insertTestMember("new-owner@example.test", membership.organisationId, membership.workspaceId, "employee", []);
+    const response = await httpJson(`/api/v1/admin/members/${targetId}/transfer-owner`, { currentPassword: "Valid-Test-Password-42!", otp: totpCode(secret) }, session.cookies, true, tenantHeaders(session));
+    expect(response.status, JSON.stringify(response.data)).toBe(200);
+    const state = await pool!.query<{ owner_user_id: string }>("SELECT owner_user_id FROM install_state WHERE id=true");
+    expect(state.rows[0]!.owner_user_id).toBe(targetId);
+    const roles = await pool!.query<{ user_id: string; role: string }>("SELECT user_id,role FROM memberships WHERE organisation_id=$1 AND workspace_id=$2 AND user_id=ANY($3::uuid[])", [membership.organisationId, membership.workspaceId, [ownerId, targetId]]);
+    expect(roles.rows).toEqual(expect.arrayContaining([{ user_id: ownerId, role: "admin" }, { user_id: targetId, role: "super_admin" }]));
+    const activeSessions = await pool!.query<{ count: string }>("SELECT count(*)::text AS count FROM auth_sessions WHERE user_id=ANY($1::uuid[]) AND revoked_at IS NULL", [[ownerId, targetId]]);
+    expect(activeSessions.rows[0]!.count).toBe("0");
+    const audit = await pool!.query<{ action: string }>("SELECT action FROM audit_events WHERE entity='organisation' AND record_id=$1", [targetId]);
+    expect(audit.rows.map(row => row.action)).toContain("transferred_owner");
+  }, 60000);
+});

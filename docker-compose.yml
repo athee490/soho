@@ -27,6 +27,7 @@ services:
       PORT: 8080
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL using the soho_app runtime role}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      SOHO_PUBLIC_HOSTNAME: ${SOHO_PUBLIC_HOSTNAME:?Set SOHO_PUBLIC_HOSTNAME to the exact public DNS name}
       APP_ORIGINS: ${APP_ORIGINS:-http://localhost:3000}
       TRUST_PROXY: "false"
       PGPOOL_MAX: ${PGPOOL_MAX:-12}
@@ -112,6 +113,7 @@ services:
       BOOTSTRAP_OWNER_NAME: ${BOOTSTRAP_OWNER_NAME:?Set BOOTSTRAP_OWNER_NAME}
       BOOTSTRAP_OWNER_PASSWORD: ${BOOTSTRAP_OWNER_PASSWORD:?Set a strong one-time BOOTSTRAP_OWNER_PASSWORD}
       BOOTSTRAP_ORGANISATION_NAME: ${BOOTSTRAP_ORGANISATION_NAME:-Soho One Organisation}
+      SOHO_PUBLIC_HOSTNAME: ${SOHO_PUBLIC_HOSTNAME:?Set SOHO_PUBLIC_HOSTNAME to the exact public DNS name}
     command: ["node", "apps/api/dist/bootstrap.js"]
     depends_on:
       db:

@@ -7,3 +7,6 @@
   handle { reverse_proxy web:80 }
   header { -Server X-Powered-By }
 }
+
+# For each DNS-verified custom hostname, add a separate site block with the
+# same handlers above. Do not enable unrestricted on-demand TLS.
