@@ -8,7 +8,7 @@ const initialChannels = ["general", "announcements", "sales", "support", "produc
 export function CliqScreen({ data, actions }: { data: DemoState; actions: ScreenActions }) {
   const [active, setActive] = useState("general");
   const [draft, setDraft] = useState("");
-  const channels = useMemo(() => Array.from(new Set([...initialChannels, ...data.messages.map(message => message.channel)])), [data.messages]);
+  const channels = useMemo(() => Array.from(new Set([...initialChannels, ...data.channels.map(channel => channel.name), ...data.messages.map(message => message.channel)])), [data.channels, data.messages]);
   const messages = data.messages.filter(message => message.channel === active);
   const send = () => { const text = draft.trim(); if (!text) return; if (text.startsWith("/leave")) { actions.toast("Leave request composer opened. Review dates and balance before submitting."); actions.openCreate("people", "leave request"); setDraft(""); return; } if (text.startsWith("/task ")) { const title = text.slice(6).trim(); if (!title) { actions.toast("Use /task followed by a short task title."); return; } actions.create("projects", "task", { title, source: "Cliq command", project: "Meridian onboarding" }); setDraft(""); return; } actions.create("cliq", "message", { channel: active, text }); setDraft(""); };
   return <>

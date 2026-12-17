@@ -131,6 +131,13 @@ export const DEMO_STATE: DemoState = {
     { ...base("time-2"), taskId: "task-1", task: "Import mapping review", user: "Karan Rao", hours: 4, date: "2026-12-16", notes: "Reviewed GST and warehouse import mappings.", status: "Submitted", billable: true },
     { ...base("time-3"), taskId: "task-3", task: "Support workflow review", user: "Kabir Iyer", hours: 1.5, date: "2026-12-15", notes: "Validated support macros and escalation notes.", status: "Approved", billable: false },
   ],
+  channels: [
+    { ...base("channel-1"), name: "general", visibility: "Public", topic: "Company-wide updates", memberCount: 9 },
+    { ...base("channel-2"), name: "announcements", visibility: "Public", topic: "Important workspace announcements", memberCount: 9 },
+    { ...base("channel-3"), name: "sales", visibility: "Private", topic: "Pipeline and customer conversations", memberCount: 5 },
+    { ...base("channel-4"), name: "support", visibility: "Private", topic: "Support queue coordination", memberCount: 4 },
+    { ...base("channel-5"), name: "product", visibility: "Public", topic: "Product feedback and delivery", memberCount: 6 },
+  ],
   messages: [
     { ...base("msg-1"), channel: "general", sender: "Priya Menon", text: "Morning team — the year-end workspace review is on the calendar for Thursday.", occurredAt: "2026-12-16T08:34:00.000Z", threadCount: 3 },
     { ...base("msg-2"), channel: "sales", sender: "Ananya Shah", text: "Meridian proposal is ready for a final review. I added the tax note and rollout milestones.", occurredAt: "2026-12-16T07:52:00.000Z", threadCount: 2 },
