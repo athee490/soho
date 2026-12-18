@@ -11,7 +11,7 @@ This roadmap sequences the 61-page Product & Engineering Master Specification (v
 - Close one task at a time only after code, migration, authorization, tests, docs and required evidence are present. Cross-task dependencies may be prepared, but do not mark dependent work closed early.
 - Baseline preview uses explicitly synthetic demo data. It is not the production deployment.
 
-**Current progress:** **Stage 2/8, 20/32 Stage 2 tasks, 20/170 tasks overall.** `ID-001` through `ID-014`, `ID-021` through `ID-023`, and `PL-001` through `PL-003` are complete. `PL-004`, organisation, workspace and branch context, is next.
+**Current progress:** **Stage 2/8, 21/32 Stage 2 tasks, 21/170 tasks overall.** `ID-001` through `ID-014`, `ID-021` through `ID-023`, and `PL-001` through `PL-004` are complete. `PL-005`, cursor pagination, sorting and filter builder, is next.
 
 ## Delivery stages
 
@@ -115,7 +115,7 @@ ASVS mapping, external penetration test/retest, privacy lifecycle, load/soak and
 | 2 | `PL-001` | P1 | Refactor App.tsx into route and shell boundaries | **Complete** — explicit route table and lazy feature routes, auth/tenant/workspace/branch shell, route error boundary, direct URL/history behavior, tests and server-auth build verified; see [`2026-12-pl-001-route-shell-boundaries.md`](implementation/2026-12-pl-001-route-shell-boundaries.md) |
 | 2 | `PL-002` | P1 | Create reusable design system | **Complete** — shared tokens and controls, accessible fields/dialog/menu/mobile navigation, markup/accessibility tests and Chromium pixel baseline verified; see [`2026-12-pl-002-reusable-design-system.md`](implementation/2026-12-pl-002-reusable-design-system.md) |
 | 2 | `PL-003` | P0 | Server-only production mode | **Complete** — server-only production build/startup/preview guards, compile-time disabled demo storage, persistent API error handling, and Chromium smoke across all 13 business routes; see [`2026-12-pl-003-server-only-production-mode.md`](implementation/2026-12-pl-003-server-only-production-mode.md) |
-| 2 | `PL-004` | P0 | Organisation, workspace and branch context | Implementation/evidence not yet verified against acceptance criteria |
+| 2 | `PL-004` | P0 | Organisation, workspace and branch context | **Complete** — centralized authenticated membership and branch context, validated scope headers, visible org/workspace/branch names, stale-data and subscription invalidation, route/history restoration and Chromium/PostgreSQL acceptance; see [`2026-12-pl-004-tenant-context.md`](implementation/2026-12-pl-004-tenant-context.md) |
 | 2 | `PL-005` | P1 | Cursor pagination, sorting and filter builder | Implementation/evidence not yet verified against acceptance criteria |
 | 2 | `PL-006` | P1 | Global search and command palette | Implementation/evidence not yet verified against acceptance criteria |
 | 2 | `PL-011` | P1 | Global settings and feature flags | Implementation/evidence not yet verified against acceptance criteria |

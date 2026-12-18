@@ -270,6 +270,7 @@ describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery",
   it("stores only a refresh hash, rotates short-lived tokens, and revokes on refresh-token replay", async () => {
     const signedIn = await login();
     expect(signedIn.status).toBe(200);
+    expect(signedIn.data.memberships[0].branches).toContainEqual(expect.objectContaining({ name: "Head office" }));
     expect(signedIn.data.accessToken).toBeUndefined();
     expect(signedIn.data.refreshToken).toBeUndefined();
     const initialCookies = signedIn.cookies;
@@ -294,6 +295,7 @@ describe.skipIf(!testDatabaseUrl)("ID-003/ID-004 identity and account recovery",
 
     const me = await httpJson("/api/v1/auth/me", undefined, initialCookies);
     expect(me.status).toBe(200);
+    expect(me.data.memberships[0].branches).toContainEqual(expect.objectContaining({ name: "Head office" }));
 
     const refreshed = await httpJson("/api/v1/auth/refresh", {}, initialCookies);
     expect(refreshed.status, JSON.stringify(refreshed.data)).toBe(200);

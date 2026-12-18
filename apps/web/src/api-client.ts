@@ -1,6 +1,6 @@
 import type { DemoState, ModuleKey, RoleKey } from "@soho/contracts";
 
-export type Membership = { organisationId: string; organisationName: string; workspaceId: string; workspaceName: string; role: RoleKey; branchIds: string[] };
+export type Membership = { organisationId: string; organisationName: string; workspaceId: string; workspaceName: string; role: RoleKey; branchIds: string[]; branches?: { id: string; name: string }[] };
 export type ApiUser = { id: string; email: string; name: string };
 export type SessionInfo = { user: ApiUser; memberships: Membership[]; mfaEnabled: boolean; mfaRequired: boolean; mfaRequiredRoles?: string[]; securityNotice?: string | null };
 export type SecuritySessionInfo = { sessionId: string; deviceLabel: string; userAgent: string | null; ipCoarse: string | null; createdAt: string; lastSeenAt: string; expiresAt: string; idleExpiresAt: string; revokedAt: string | null; active: boolean; current: boolean };
@@ -20,6 +20,13 @@ export type InvitationIssue = { data: { id: string; email: string | null; role: 
 export type ScopeAssignment = { id: string; name: string; description: string; assignments: { workspaceId: string; workspaceName: string; branchIds: string[] }[]; active: boolean };
 export type RoleAccessPreview = { role: RoleKey; workspaceId: string; branchId: string | null; permissions: string[]; modules: string[]; previewOnly: true; sessionChanged: false };
 const baseUrl = import.meta.env.VITE_API_BASE_URL ?? "";
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function assertValidScope(scope: ApiScope): void {
+  if (!UUID_PATTERN.test(scope.organisationId) || !UUID_PATTERN.test(scope.workspaceId) || (scope.branchId !== undefined && !UUID_PATTERN.test(scope.branchId))) {
+    throw new Error("Invalid organisation, workspace, or branch scope identifier.");
+  }
+}
 
 function cookieValue(name: string): string | undefined {
   if (typeof document === "undefined") return undefined;
@@ -44,6 +51,7 @@ function refreshAccess(): Promise<boolean> {
 }
 
 async function request<T>(path: string, options: RequestInit = {}, scope?: ApiScope): Promise<T> {
+  if (scope) assertValidScope(scope);
   const send = () => {
     const headers = new Headers(options.headers);
     headers.set("Accept", "application/json");
@@ -78,9 +86,17 @@ function assertSessionPayload(payload: unknown): asserts payload is SessionInfo 
   if (!session.user || typeof session.user.id !== "string" || typeof session.user.email !== "string" || typeof session.user.name !== "string" || !Array.isArray(session.memberships)) {
     throw new Error("The API returned an invalid authentication session.");
   }
+  for (const item of session.memberships) {
+    if (!item || typeof item !== "object") throw new Error("The API returned an invalid authentication membership.");
+    const membership = item as Partial<Membership>;
+    if (!UUID_PATTERN.test(membership.organisationId ?? "") || !UUID_PATTERN.test(membership.workspaceId ?? "") || !Array.isArray(membership.branchIds) || membership.branchIds.some(id => typeof id !== "string" || !UUID_PATTERN.test(id)) || (membership.branches !== undefined && (!Array.isArray(membership.branches) || membership.branches.some(branch => !branch || !UUID_PATTERN.test(branch.id) || typeof branch.name !== "string")))) {
+      throw new Error("The API returned an invalid authentication membership.");
+    }
+  }
 }
 
 async function downloadCsv(path: string, scope: ApiScope): Promise<Blob> {
+  assertValidScope(scope);
   const send = () => fetch(`${baseUrl}${path}`, { credentials: "include", headers: { Accept: "text/csv", "X-Organisation-Id": scope.organisationId, "X-Workspace-Id": scope.workspaceId, ...(scope.branchId ? { "X-Branch-Id": scope.branchId } : {}) } });
   let response = await send();
   if (response.status === 401 && await refreshAccess()) response = await send();

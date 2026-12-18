@@ -154,7 +154,7 @@ async function main() {
           contentType: "application/json",
           body: JSON.stringify({
             user: { id: "smoke-user", email: "owner@example.test", name: "Production Smoke Owner" },
-            memberships: [{ organisationId: "smoke-org", organisationName: "Smoke Organisation", workspaceId: "smoke-workspace", workspaceName: "Smoke Workspace", role: "super_admin", branchIds: ["smoke-branch"] }],
+            memberships: [{ organisationId: "11111111-1111-4111-8111-111111111111", organisationName: "Smoke Organisation", workspaceId: "22222222-2222-4222-8222-222222222222", workspaceName: "Smoke Workspace", role: "super_admin", branchIds: ["33333333-3333-4333-8333-333333333333"], branches: [{ id: "33333333-3333-4333-8333-333333333333", name: "Smoke Branch" }] }],
             mfaEnabled: true,
             mfaRequired: false,
           }),
@@ -169,6 +169,63 @@ async function main() {
     assert.deepEqual(await workspacePage.evaluate(() => window.__sohoDemoStorageReads), [], "An authenticated API outage read browser demo storage.");
     console.log("PASS: an outage after authentication shows a persistent error, not empty-as-success or synthetic records.");
     await workspacePage.close();
+
+    const contextPage = await browser.newPage({ viewport: { width: 1280, height: 850 } });
+    const orgA = "11111111-1111-4111-8111-111111111111";
+    const workspaceA = "22222222-2222-4222-8222-222222222222";
+    const branchA = "33333333-3333-4333-8333-333333333333";
+    const branchB = "44444444-4444-4444-8444-444444444444";
+    const orgB = "55555555-5555-4555-8555-555555555555";
+    const workspaceB = "66666666-6666-4666-8666-666666666666";
+    const branchC = "77777777-7777-4777-8777-777777777777";
+    const observedTenantScopes = [];
+    await contextPage.route("**/api/v1/**", route => {
+      const requestPath = new URL(route.request().url()).pathname;
+      if (requestPath === "/api/v1/auth/me") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
+        user: { id: "smoke-user", email: "owner@example.test", name: "Context Smoke Owner" },
+        memberships: [
+          { organisationId: orgA, organisationName: "Smoke Organisation", workspaceId: workspaceA, workspaceName: "Bengaluru Workspace", role: "super_admin", branchIds: [branchA, branchB], branches: [{ id: branchA, name: "Head Office" }, { id: branchB, name: "West Warehouse" }] },
+          { organisationId: orgB, organisationName: "Northstar Group", workspaceId: workspaceB, workspaceName: "Mumbai Workspace", role: "admin", branchIds: [branchC], branches: [{ id: branchC, name: "East Warehouse" }] },
+        ],
+        mfaEnabled: true,
+        mfaRequired: false,
+      }) });
+      if (requestPath === "/api/v1/records") {
+        const headers = route.request().headers();
+        observedTenantScopes.push({ organisationId: headers["x-organisation-id"], workspaceId: headers["x-workspace-id"], branchId: headers["x-branch-id"] });
+        return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ data: [], nextCursor: null, limit: 100 }) });
+      }
+      if (requestPath === "/api/v1/audit") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ data: [], nextCursor: null, limit: 50 }) });
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ data: [] }) });
+    });
+    await contextPage.goto(`${url}/crm?org=${orgA}&workspace=${workspaceA}&branch=${branchB}`, { waitUntil: "domcontentloaded" });
+    await contextPage.getByTestId("current-tenant-context").getByText("Smoke Organisation").waitFor({ timeout: 8000 });
+    await contextPage.getByTestId("current-branch-context").getByText("Current branch: West Warehouse").waitFor({ timeout: 8000 });
+    assert(observedTenantScopes.some(scope => scope.organisationId === orgA && scope.workspaceId === workspaceA && scope.branchId === branchB), "Initial workspace records were not requested under the restored branch scope.");
+    await contextPage.locator("#branch-select").selectOption(branchA);
+    await contextPage.getByTestId("current-branch-context").getByText("Current branch: Head Office").waitFor({ timeout: 8000 });
+    await contextPage.waitForFunction(() => document.querySelector("#branch-select")?.value === "33333333-3333-4333-8333-333333333333");
+    await delay(250);
+    assert(observedTenantScopes.some(scope => scope.organisationId === orgA && scope.workspaceId === workspaceA && scope.branchId === branchA), "Branch change did not load records with the new branch header.");
+    assert.equal(new URL(contextPage.url()).searchParams.get("branch"), branchA, "Branch switch was not persisted in the URL.");
+    await contextPage.getByRole("link", { name: "Soho Books" }).click();
+    assert.equal(new URL(contextPage.url()).searchParams.get("org"), orgA, "In-app navigation dropped the organisation scope.");
+    assert.equal(new URL(contextPage.url()).searchParams.get("workspace"), workspaceA, "In-app navigation dropped the workspace scope.");
+    assert.equal(new URL(contextPage.url()).searchParams.get("branch"), branchA, "In-app navigation dropped the branch scope.");
+    await contextPage.evaluate(() => history.back());
+    await contextPage.getByTestId("current-branch-context").getByText("Current branch: Head Office").waitFor({ timeout: 8000 });
+    await contextPage.evaluate(() => history.back());
+    await contextPage.getByTestId("current-branch-context").getByText("Current branch: West Warehouse").waitFor({ timeout: 8000 });
+    await contextPage.reload({ waitUntil: "domcontentloaded" });
+    await contextPage.getByTestId("current-branch-context").getByText("Current branch: West Warehouse").waitFor({ timeout: 8000 });
+    await contextPage.locator("#organisation-select").selectOption(`${orgB}::${workspaceB}`);
+    await contextPage.getByTestId("current-tenant-context").getByText("Northstar Group").waitFor({ timeout: 8000 });
+    await contextPage.getByTestId("current-branch-context").getByText("Current branch: East Warehouse").waitFor({ timeout: 8000 });
+    await delay(250);
+    assert(observedTenantScopes.some(scope => scope.organisationId === orgB && scope.workspaceId === workspaceB && scope.branchId === branchC), "Organisation change did not load records with the new workspace and branch headers.");
+    assert.equal(new URL(contextPage.url()).searchParams.get("org"), orgB, "Organisation switch was not persisted in the URL.");
+    console.log("PASS: org/branch switches clear the prior view, route navigation preserves scope, and back/refresh restore valid context.");
+    await contextPage.close();
     await browser.close();
     browser = undefined;
   } finally {

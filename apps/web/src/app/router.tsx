@@ -7,6 +7,14 @@ function currentPathname() {
   return typeof window === "undefined" ? "/" : window.location.pathname;
 }
 
+export function preserveTenantContext(destination: URL, current: URL): URL {
+  const result = new URL(destination.href);
+  for (const key of ["org", "workspace", "branch"]) {
+    if (!result.searchParams.has(key) && current.searchParams.has(key)) result.searchParams.set(key, current.searchParams.get(key)!);
+  }
+  return result;
+}
+
 export function BrowserRouter({ children }: { children: ReactNode }) {
   const [pathname, setPathname] = useState(currentPathname);
   useEffect(() => {
@@ -15,8 +23,11 @@ export function BrowserRouter({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("popstate", sync);
   }, []);
   const navigate = useCallback((to: string, options: { replace?: boolean } = {}) => {
-    if (options.replace) window.history.replaceState(null, "", to);
-    else window.history.pushState(null, "", to);
+    const current = new URL(window.location.href);
+    const destination = preserveTenantContext(new URL(to, window.location.origin), current);
+    const next = `${destination.pathname}${destination.search}${destination.hash}`;
+    if (options.replace) window.history.replaceState({ ...window.history.state }, "", next);
+    else window.history.pushState({ ...window.history.state }, "", next);
     setPathname(window.location.pathname);
     window.scrollTo({ top: 0, behavior: "auto" });
   }, []);
